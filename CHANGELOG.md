@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-10
+
 ### Fixed
 - **CycloneDX 1.5, 1.6 and 1.7 SBOMs are now shown with their own version.** They were
   already parsed, but the detected format was wrong in every output: JSON 1.6 was shown as
