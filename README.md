@@ -16,7 +16,7 @@ ShieldBOM parses SBOM files (SPDX, CycloneDX), matches components against known 
 
 ## Features
 
-- **SBOM parsing** -- SPDX 2.3 (JSON, Tag-Value) and CycloneDX 1.4/1.5 (JSON, XML)
+- **SBOM parsing** -- SPDX 2.3 (JSON, Tag-Value) and CycloneDX 1.4-1.7 (JSON, XML)
 - **Vulnerability matching** -- OSV.dev by PURL, NVD by CPE or keyword, with CVSS severity and the CISA KEV catalogue. In online scans, lookups that failed or were not possible are reported as such, never as "no vulnerabilities" (offline scans cover less; see Quick Start)
 - **License conflict detection** -- Flags known-incompatible combinations (e.g., GPL-3.0 + proprietary)
 - **Multiple output formats** -- Human-readable table, JSON, SARIF 2.1.0, HTML, and an EU CRA readiness report
@@ -29,7 +29,9 @@ ShieldBOM parses SBOM files (SPDX, CycloneDX), matches components against known 
 | Standard | Versions | File Types |
 |----------|----------|------------|
 | SPDX | 2.3 | `.spdx.json`, `.spdx` (Tag-Value) |
-| CycloneDX | 1.4, 1.5 | `.cdx.json`, `.cdx.xml` |
+| CycloneDX | 1.4, 1.5, 1.6, 1.7 | `.cdx.json`, `.cdx.xml` |
+
+From each top-level CycloneDX component (nested components and `metadata.component` are not read yet), ShieldBOM reads the name, version, purl, CPE, supplier, licenses and (JSON only) hashes. Other fields, including those added in CycloneDX 1.6 and 1.7, are ignored. In CycloneDX XML, license expressions (`<expression>`, and `<expression-detailed>` added in 1.7) are not read yet, so licenses written that way are reported as missing and not checked for conflicts. A CycloneDX file whose version is missing or not in the table is parsed the same way and shown as "CycloneDX 1.4".
 
 ## Quick Start
 

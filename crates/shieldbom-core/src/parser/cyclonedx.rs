@@ -56,6 +56,37 @@ struct CdxHash {
     content: Option<String>,
 }
 
+/// Map a CycloneDX JSON `specVersion` to the format shown in reports.
+/// Versions other than 1.5-1.7 (including a missing one) are shown as 1.4,
+/// which is the oldest version the parser targets.
+fn json_format(spec_version: Option<&str>) -> SourceFormat {
+    match spec_version.map(str::trim) {
+        Some("1.5") => SourceFormat::CycloneDx15Json,
+        Some("1.6") => SourceFormat::CycloneDx16Json,
+        Some("1.7") => SourceFormat::CycloneDx17Json,
+        _ => SourceFormat::CycloneDx14Json,
+    }
+}
+
+/// Map a CycloneDX XML `specVersion` attribute to the format shown in reports.
+/// Same fallback as [`json_format`].
+fn xml_format(spec_version: Option<&str>) -> SourceFormat {
+    match spec_version.map(str::trim) {
+        Some("1.5") => SourceFormat::CycloneDx15Xml,
+        Some("1.6") => SourceFormat::CycloneDx16Xml,
+        Some("1.7") => SourceFormat::CycloneDx17Xml,
+        _ => SourceFormat::CycloneDx14Xml,
+    }
+}
+
+/// Take the version from a CycloneDX XML namespace URI
+/// (`http://cyclonedx.org/schema/bom/1.6` -> `1.6`).
+fn xml_namespace_version(ns: &str) -> Option<&str> {
+    ns.trim()
+        .trim_end_matches('/')
+        .strip_prefix("http://cyclonedx.org/schema/bom/")
+}
+
 const MAX_SBOM_SIZE: usize = 50 * 1024 * 1024; // 50MB
 
 pub fn parse_json(content: &str) -> Result<ParsedSbom> {
@@ -69,10 +100,7 @@ pub fn parse_json(content: &str) -> Result<ParsedSbom> {
     let doc: CdxDocument = serde_json::from_str(content)
         .map_err(|e| crate::errors::ShieldBomError::ParseError(format!("CycloneDX JSON: {e}")))?;
 
-    let format = match doc.spec_version.as_deref() {
-        Some("1.5") | Some("1.6") => SourceFormat::CycloneDx15Json,
-        _ => SourceFormat::CycloneDx14Json,
-    };
+    let format = json_format(doc.spec_version.as_deref());
 
     let components = doc
         .components
@@ -118,10 +146,11 @@ pub fn parse_xml(content: &str) -> Result<ParsedSbom> {
     let doc: CdxXmlDocument = quick_xml::de::from_str(content)
         .map_err(|e| crate::errors::ShieldBomError::ParseError(format!("CycloneDX XML: {e}")))?;
 
-    let format = match doc.spec_version.as_deref() {
-        Some("1.5") | Some("1.6") => SourceFormat::CycloneDx15Xml,
-        _ => SourceFormat::CycloneDx14Xml,
-    };
+    let format = xml_format(
+        doc.spec_version
+            .as_deref()
+            .or_else(|| doc.xmlns.as_deref().and_then(xml_namespace_version)),
+    );
 
     let components = doc
         .components
@@ -198,8 +227,13 @@ fn convert_cdx_component(c: CdxComponent, format: SourceFormat) -> Component {
 #[derive(Debug, Deserialize)]
 #[serde(rename = "bom")]
 struct CdxXmlDocument {
+    /// Not part of the CycloneDX XML schema, but accepted if a tool writes it.
     #[serde(rename = "@specVersion")]
     spec_version: Option<String>,
+    /// CycloneDX XML states its version in the namespace,
+    /// e.g. `http://cyclonedx.org/schema/bom/1.6`.
+    #[serde(rename = "@xmlns")]
+    xmlns: Option<String>,
     components: Option<CdxXmlComponents>,
 }
 
@@ -282,5 +316,109 @@ mod tests {
         let big = "x".repeat(51 * 1024 * 1024);
         let err = parse_json(&big).unwrap_err();
         assert!(err.to_string().contains("50MB"));
+    }
+
+    fn cdx_json(spec: &str) -> String {
+        format!(
+            r#"{{"bomFormat":"CycloneDX","specVersion":"{spec}","version":1,
+               "components":[{{"type":"library","name":"zlib","version":"1.2.13",
+               "purl":"pkg:generic/zlib@1.2.13"}}]}}"#
+        )
+    }
+
+    fn cdx_xml(spec: &str) -> String {
+        format!(
+            r#"<?xml version="1.0"?>
+<bom xmlns="http://cyclonedx.org/schema/bom/{spec}" serialNumber="urn:uuid:3e671687-395b-41f5-a30f-a58921a69b79" version="1">
+  <components>
+    <component type="library"><name>zlib</name><version>1.2.13</version></component>
+  </components>
+</bom>"#
+        )
+    }
+
+    #[test]
+    fn parse_json_reports_each_spec_version() {
+        for (spec, expected) in [
+            ("1.4", SourceFormat::CycloneDx14Json),
+            ("1.5", SourceFormat::CycloneDx15Json),
+            ("1.6", SourceFormat::CycloneDx16Json),
+            ("1.7", SourceFormat::CycloneDx17Json),
+        ] {
+            let sbom = parse_json(&cdx_json(spec)).unwrap();
+            assert_eq!(sbom.format_detected, expected, "specVersion {spec}");
+            assert_eq!(sbom.components.len(), 1, "specVersion {spec}");
+            assert_eq!(sbom.components[0].source_format, expected);
+        }
+    }
+
+    #[test]
+    fn parse_xml_reports_each_spec_version() {
+        for (spec, expected) in [
+            ("1.4", SourceFormat::CycloneDx14Xml),
+            ("1.5", SourceFormat::CycloneDx15Xml),
+            ("1.6", SourceFormat::CycloneDx16Xml),
+            ("1.7", SourceFormat::CycloneDx17Xml),
+        ] {
+            let sbom = parse_xml(&cdx_xml(spec)).unwrap();
+            assert_eq!(sbom.format_detected, expected, "specVersion {spec}");
+            assert_eq!(sbom.components.len(), 1, "specVersion {spec}");
+            assert_eq!(sbom.components[0].source_format, expected);
+        }
+    }
+
+    #[test]
+    fn parse_xml_accepts_spec_version_attribute() {
+        let xml = r#"<bom specVersion="1.6" version="1"><components>
+<component type="library"><name>zlib</name></component></components></bom>"#;
+        let sbom = parse_xml(xml).unwrap();
+        assert_eq!(sbom.format_detected, SourceFormat::CycloneDx16Xml);
+    }
+
+    #[test]
+    fn xml_namespace_version_parses_cyclonedx_uri() {
+        assert_eq!(
+            xml_namespace_version("http://cyclonedx.org/schema/bom/1.7"),
+            Some("1.7")
+        );
+        assert_eq!(
+            xml_namespace_version("http://cyclonedx.org/schema/bom/1.6/"),
+            Some("1.6")
+        );
+        assert_eq!(xml_namespace_version("http://example.com/bom/1.6"), None);
+    }
+
+    #[test]
+    fn spec_version_with_surrounding_spaces_is_recognized() {
+        assert_eq!(json_format(Some("1.6 ")), SourceFormat::CycloneDx16Json);
+        assert_eq!(xml_format(Some(" 1.7")), SourceFormat::CycloneDx17Xml);
+    }
+
+    #[test]
+    fn display_names_match_spec_version() {
+        assert_eq!(
+            SourceFormat::CycloneDx16Json.to_string(),
+            "CycloneDX 1.6 (JSON)"
+        );
+        assert_eq!(
+            SourceFormat::CycloneDx16Xml.to_string(),
+            "CycloneDX 1.6 (XML)"
+        );
+        assert_eq!(
+            SourceFormat::CycloneDx17Json.to_string(),
+            "CycloneDX 1.7 (JSON)"
+        );
+        assert_eq!(
+            SourceFormat::CycloneDx17Xml.to_string(),
+            "CycloneDX 1.7 (XML)"
+        );
+    }
+
+    #[test]
+    fn unknown_or_missing_spec_version_falls_back_to_1_4() {
+        assert_eq!(json_format(Some("9.9")), SourceFormat::CycloneDx14Json);
+        assert_eq!(json_format(None), SourceFormat::CycloneDx14Json);
+        assert_eq!(xml_format(Some("1.8")), SourceFormat::CycloneDx14Xml);
+        assert_eq!(xml_format(None), SourceFormat::CycloneDx14Xml);
     }
 }

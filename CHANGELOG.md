@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **CycloneDX 1.5, 1.6 and 1.7 SBOMs are now shown with their own version.** They were
+  already parsed, but the detected format was wrong in every output: JSON 1.6 was shown as
+  "CycloneDX 1.5" and JSON 1.7 as "CycloneDX 1.4". XML files of every version were shown as
+  "CycloneDX 1.4", because the version was read from a `specVersion` attribute that the
+  CycloneDX XML schema does not have; it is now read from the namespace
+  (`http://cyclonedx.org/schema/bom/1.x`). The JSON report's `format_detected` value changes
+  accordingly (for example `CycloneDx17Json`, `CycloneDx16Xml`).
+  ([#1](https://github.com/kazu11max17/shieldbom/issues/1))
+
+### Changed
+- README lists CycloneDX 1.6 and 1.7 as supported input formats, and says which fields are
+  read.
+
 ## [0.3.4] - 2026-11-25
 
 ### Added

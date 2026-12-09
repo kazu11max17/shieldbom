@@ -31,6 +31,10 @@ pub enum SourceFormat {
     CycloneDx14Xml,
     CycloneDx15Json,
     CycloneDx15Xml,
+    CycloneDx16Json,
+    CycloneDx16Xml,
+    CycloneDx17Json,
+    CycloneDx17Xml,
     Unknown,
 }
 
@@ -43,6 +47,10 @@ impl fmt::Display for SourceFormat {
             Self::CycloneDx14Xml => write!(f, "CycloneDX 1.4 (XML)"),
             Self::CycloneDx15Json => write!(f, "CycloneDX 1.5 (JSON)"),
             Self::CycloneDx15Xml => write!(f, "CycloneDX 1.5 (XML)"),
+            Self::CycloneDx16Json => write!(f, "CycloneDX 1.6 (JSON)"),
+            Self::CycloneDx16Xml => write!(f, "CycloneDX 1.6 (XML)"),
+            Self::CycloneDx17Json => write!(f, "CycloneDX 1.7 (JSON)"),
+            Self::CycloneDx17Xml => write!(f, "CycloneDX 1.7 (XML)"),
             Self::Unknown => write!(f, "Unknown"),
         }
     }

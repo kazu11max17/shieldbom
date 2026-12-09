@@ -31,12 +31,14 @@ pub fn parse_sbom(path: &Path) -> Result<ParsedSbom> {
     let sbom = match format {
         SourceFormat::Spdx23Json => spdx::parse_json(&content),
         SourceFormat::Spdx23TagValue => spdx::parse_tag_value(&content),
-        SourceFormat::CycloneDx14Json | SourceFormat::CycloneDx15Json => {
-            cyclonedx::parse_json(&content)
-        }
-        SourceFormat::CycloneDx14Xml | SourceFormat::CycloneDx15Xml => {
-            cyclonedx::parse_xml(&content)
-        }
+        SourceFormat::CycloneDx14Json
+        | SourceFormat::CycloneDx15Json
+        | SourceFormat::CycloneDx16Json
+        | SourceFormat::CycloneDx17Json => cyclonedx::parse_json(&content),
+        SourceFormat::CycloneDx14Xml
+        | SourceFormat::CycloneDx15Xml
+        | SourceFormat::CycloneDx16Xml
+        | SourceFormat::CycloneDx17Xml => cyclonedx::parse_xml(&content),
         _ => Err(ShieldBomError::UnsupportedFormat(format.to_string()).into()),
     }?;
 
@@ -79,11 +81,13 @@ fn detect_format(path: &Path, content: &str) -> Result<SourceFormat> {
     if filename.ends_with(".spdx") || filename.ends_with(".spdx.tv") {
         return Ok(SourceFormat::Spdx23TagValue);
     }
+    // For CycloneDX, detection only picks the JSON or XML parser. The parser
+    // reads the spec version and sets the format shown in reports.
     if filename.ends_with(".cdx.json") || filename.ends_with(".bom.json") {
-        return Ok(detect_cdx_json_version(content));
+        return Ok(SourceFormat::CycloneDx14Json);
     }
     if filename.ends_with(".cdx.xml") || filename.ends_with(".bom.xml") {
-        return Ok(detect_cdx_xml_version(content));
+        return Ok(SourceFormat::CycloneDx14Xml);
     }
 
     // Try content-based detection
@@ -94,7 +98,7 @@ fn detect_format(path: &Path, content: &str) -> Result<SourceFormat> {
                 return Ok(SourceFormat::Spdx23Json);
             }
             if value.get("bomFormat").is_some() {
-                return Ok(detect_cdx_json_version(content));
+                return Ok(SourceFormat::CycloneDx14Json);
             }
         }
     }
@@ -104,7 +108,7 @@ fn detect_format(path: &Path, content: &str) -> Result<SourceFormat> {
     }
 
     if trimmed.starts_with('<') && trimmed.contains("cyclonedx") {
-        return Ok(detect_cdx_xml_version(content));
+        return Ok(SourceFormat::CycloneDx14Xml);
     }
 
     Err(ShieldBomError::UnsupportedFormat(format!(
@@ -114,25 +118,44 @@ fn detect_format(path: &Path, content: &str) -> Result<SourceFormat> {
     .into())
 }
 
-fn detect_cdx_json_version(content: &str) -> SourceFormat {
-    if content.contains("\"specVersion\"")
-        && (content.contains("\"1.5\"") || content.contains("\"1.6\""))
-    {
-        return SourceFormat::CycloneDx15Json;
-    }
-    SourceFormat::CycloneDx14Json
-}
-
-fn detect_cdx_xml_version(content: &str) -> SourceFormat {
-    if content.contains("specVersion=\"1.5\"") || content.contains("specVersion=\"1.6\"") {
-        return SourceFormat::CycloneDx15Xml;
-    }
-    SourceFormat::CycloneDx14Xml
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// File -> detection -> parser -> reported format, for CycloneDX 1.6/1.7.
+    #[test]
+    fn parse_sbom_reports_cyclonedx_version_from_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                "a.cdx.json",
+                r#"{"bomFormat":"CycloneDX","specVersion":"1.7","version":1,"components":[]}"#,
+                SourceFormat::CycloneDx17Json,
+            ),
+            (
+                // No CycloneDX extension: detected from the content.
+                "b.json",
+                r#"{"bomFormat":"CycloneDX","specVersion":"1.6","version":1,"components":[]}"#,
+                SourceFormat::CycloneDx16Json,
+            ),
+            (
+                "c.cdx.xml",
+                r#"<?xml version="1.0"?><bom xmlns="http://cyclonedx.org/schema/bom/1.6" version="1"><components/></bom>"#,
+                SourceFormat::CycloneDx16Xml,
+            ),
+            (
+                "d.xml",
+                r#"<?xml version="1.0"?><bom xmlns="http://cyclonedx.org/schema/bom/1.7" version="1"><components/></bom>"#,
+                SourceFormat::CycloneDx17Xml,
+            ),
+        ];
+        for (name, body, expected) in cases {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            let sbom = parse_sbom(&path).unwrap();
+            assert_eq!(sbom.format_detected, expected, "{name}");
+        }
+    }
 
     #[test]
     fn test_sanitize_component_name_removes_traversal() {
