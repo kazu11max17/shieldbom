@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-17
+
 ### Security
 - quick-xml 0.36 → 0.42, which fixes RUSTSEC-2026-0194 (quadratic time on tags with many
   attributes) and RUSTSEC-2026-0195 (unbounded memory for namespace declarations). CycloneDX
