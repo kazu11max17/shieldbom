@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attributes) and RUSTSEC-2026-0195 (unbounded memory for namespace declarations). CycloneDX
   XML files with more than 128 namespace bindings in scope are now rejected as a parse error
   (a limit set by quick-xml).
+- rusqlite 0.31 → 0.44, which bundles SQLite 3.55.0 and fixes RUSTSEC-2026-0459
+  (CVE-2026-119375 in the bundled SQLite). A local database created by 0.3.6 worked unchanged
+  in our tests.
 
 ### Fixed
 - CycloneDX XML: whitespace around a value is now removed also when it comes from a CDATA
