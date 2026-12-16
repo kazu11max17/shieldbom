@@ -14,19 +14,6 @@ const DB_FILE: &str = "vuln.db";
 /// OSV ecosystem list endpoint for bulk data
 const OSV_QUERY_URL: &str = "https://api.osv.dev/v1/query";
 
-/// Key ecosystems for embedded/IoT
-const TARGET_ECOSYSTEMS: &[&str] = &[
-    "crates.io",
-    "npm",
-    "PyPI",
-    "Linux",
-    "OSS-Fuzz",
-    "Go",
-    "Packagist",
-    "Maven",
-    "NuGet",
-];
-
 /// Well-known embedded packages to seed the DB with vulnerability data
 const SEED_PACKAGES: &[(&str, &str)] = &[
     ("pkg:cargo/openssl", "crates.io"),
@@ -58,6 +45,8 @@ const SEED_PACKAGES: &[(&str, &str)] = &[
 struct OsvEcosystemQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     package: Option<OsvPackageQuery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_token: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -74,6 +63,8 @@ struct OsvPackageQuery {
 struct OsvResponse {
     #[serde(default)]
     vulns: Vec<OsvVuln>,
+    #[serde(default)]
+    next_page_token: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -209,8 +200,33 @@ fn init_schema(conn: &Connection) -> Result<()> {
 // Public API: update
 // ---------------------------------------------------------------------------
 
-/// Update the local vulnerability database by fetching data from OSV.dev
-pub async fn update() -> Result<()> {
+/// What `update` did. When `failed` is not empty, `last_updated` was left as it was.
+#[derive(Debug, Clone)]
+pub struct UpdateReport {
+    /// Number of OSV lookups attempted.
+    pub queried: usize,
+    /// Lookups that did not return data: (package, reason).
+    pub failed: Vec<(String, String)>,
+    /// Vulnerability records fetched by the successful lookups.
+    pub fetched: usize,
+    /// Records in the database after the update.
+    pub record_count: i64,
+    /// `last_updated` after the update (unchanged when a lookup failed).
+    pub last_updated: Option<String>,
+}
+
+impl UpdateReport {
+    pub fn is_complete(&self) -> bool {
+        self.failed.is_empty()
+    }
+}
+
+/// Update the local vulnerability database by fetching data from OSV.dev.
+///
+/// Records from successful lookups are stored even when other lookups fail,
+/// but `last_updated` is only advanced when every lookup succeeded, so a
+/// failed update never makes an old database look fresh.
+pub async fn update() -> Result<UpdateReport> {
     let db_path = default_db_path()?;
     let conn = open_db(&db_path)?;
 
@@ -220,88 +236,97 @@ pub async fn update() -> Result<()> {
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
 
-    let mut total_inserted: usize = 0;
+    let mut fetched: usize = 0;
+    let mut failed: Vec<(String, String)> = Vec::new();
 
-    // Strategy: query OSV for each seed package to populate the DB
     for (purl, ecosystem) in SEED_PACKAGES {
         eprint!(
             "  Fetching vulnerabilities for {} ({})... ",
             purl, ecosystem
         );
 
-        let query = OsvEcosystemQuery {
-            package: Some(OsvPackageQuery {
-                purl: Some(purl.to_string()),
-                name: None,
-                ecosystem: None,
-            }),
+        let reason = match fetch_seed(&client, &conn, purl).await? {
+            Ok(count) => {
+                fetched += count;
+                eprintln!("{} vulnerabilities", count);
+                None
+            }
+            Err(reason) => Some(reason),
         };
-
-        match client.post(OSV_QUERY_URL).json(&query).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.json::<OsvResponse>().await {
-                Ok(osv_resp) => {
-                    let count = osv_resp.vulns.len();
-                    for vuln in &osv_resp.vulns {
-                        insert_vuln(&conn, vuln)?;
-                    }
-                    total_inserted += count;
-                    eprintln!("{} vulnerabilities", count);
-                }
-                Err(e) => {
-                    eprintln!("parse error: {e}");
-                }
-            },
-            Ok(resp) => {
-                eprintln!("HTTP {}", resp.status());
-            }
-            Err(e) => {
-                eprintln!("network error: {e}");
-            }
+        if let Some(reason) = reason {
+            eprintln!("FAILED ({reason})");
+            failed.push((purl.to_string(), reason));
         }
     }
 
-    // Also query by ecosystem for broader coverage
-    for ecosystem in TARGET_ECOSYSTEMS {
-        eprint!("  Querying ecosystem '{}'... ", ecosystem);
+    let record_count = record_update(&conn, failed.is_empty(), &chrono::Utc::now().to_rfc3339())?;
 
-        let query = OsvEcosystemQuery {
-            package: Some(OsvPackageQuery {
-                purl: None,
-                name: Some(String::new()),
-                ecosystem: Some(ecosystem.to_string()),
-            }),
+    Ok(UpdateReport {
+        queried: SEED_PACKAGES.len(),
+        failed,
+        fetched,
+        record_count,
+        last_updated: get_metadata(&conn, "last_updated"),
+    })
+}
+
+/// Maximum OSV result pages read for one seed package.
+const MAX_SEED_PAGES: usize = 20;
+
+/// Fetch every result page for one seed package and store the records.
+/// The inner `Err` is a lookup failure (the outer one a database error);
+/// records from pages read before a failure are kept.
+async fn fetch_seed(
+    client: &reqwest::Client,
+    conn: &Connection,
+    purl: &str,
+) -> Result<std::result::Result<usize, String>> {
+    let mut query = OsvEcosystemQuery {
+        package: Some(OsvPackageQuery {
+            purl: Some(purl.to_string()),
+            name: None,
+            ecosystem: None,
+        }),
+        page_token: None,
+    };
+    let mut count = 0;
+    for _ in 0..MAX_SEED_PAGES {
+        let resp = match client.post(OSV_QUERY_URL).json(&query).send().await {
+            Ok(resp) if resp.status().is_success() => resp,
+            Ok(resp) => return Ok(Err(format!("HTTP {}", resp.status()))),
+            Err(e) => return Ok(Err(format!("network error: {e}"))),
         };
-
-        match client.post(OSV_QUERY_URL).json(&query).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.json::<OsvResponse>().await {
-                Ok(osv_resp) => {
-                    let count = osv_resp.vulns.len();
-                    for vuln in &osv_resp.vulns {
-                        insert_vuln(&conn, vuln)?;
-                    }
-                    total_inserted += count;
-                    eprintln!("{} vulnerabilities", count);
-                }
-                Err(_) => {
-                    eprintln!("skipped (response too large or parse error)");
-                }
-            },
-            Ok(resp) => {
-                eprintln!("HTTP {}", resp.status());
-            }
-            Err(e) => {
-                eprintln!("network error: {e}");
-            }
+        let page: OsvResponse = match resp.json().await {
+            Ok(page) => page,
+            Err(e) => return Ok(Err(format!("parse error: {e}"))),
+        };
+        for vuln in &page.vulns {
+            insert_vuln(conn, vuln)?;
+        }
+        count += page.vulns.len();
+        match page.next_page_token {
+            Some(token) if !token.is_empty() => query.page_token = Some(token),
+            _ => return Ok(Ok(count)),
         }
     }
+    Ok(Err(format!(
+        "results truncated (more than {MAX_SEED_PAGES} result pages)"
+    )))
+}
 
-    // Update metadata
-    let now = chrono::Utc::now().to_rfc3339();
-    conn.execute(
-        "INSERT OR REPLACE INTO metadata (key, value) VALUES ('last_updated', ?1)",
-        params![now],
-    )
-    .map_err(|e| ShieldBomError::DatabaseError(format!("Failed to update metadata: {e}")))?;
+/// Write the metadata at the end of an update. `last_updated` is set to `now`
+/// only when `complete` is true; `record_count` and `source` are always written.
+fn record_update(conn: &Connection, complete: bool, now: &str) -> Result<i64> {
+    let meta_err = |e: rusqlite::Error| {
+        ShieldBomError::DatabaseError(format!("Failed to update metadata: {e}"))
+    };
+    if complete {
+        conn.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES ('last_updated', ?1)",
+            params![now],
+        )
+        .map_err(meta_err)?;
+    }
 
     let record_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM vulnerabilities", [], |row| row.get(0))
@@ -310,20 +335,15 @@ pub async fn update() -> Result<()> {
         "INSERT OR REPLACE INTO metadata (key, value) VALUES ('record_count', ?1)",
         params![record_count.to_string()],
     )
-    .map_err(|e| ShieldBomError::DatabaseError(format!("Failed to update metadata: {e}")))?;
+    .map_err(meta_err)?;
 
     conn.execute(
         "INSERT OR REPLACE INTO metadata (key, value) VALUES ('source', 'OSV.dev')",
         [],
     )
-    .map_err(|e| ShieldBomError::DatabaseError(format!("Failed to update metadata: {e}")))?;
+    .map_err(meta_err)?;
 
-    eprintln!(
-        "\nDone. {} total records fetched, {} records in database.",
-        total_inserted, record_count
-    );
-
-    Ok(())
+    Ok(record_count)
 }
 
 fn insert_vuln(conn: &Connection, vuln: &OsvVuln) -> Result<()> {
@@ -920,6 +940,56 @@ mod tests {
         assert!(!is_version_affected("2.0.0", "0.9.0,1.0.0,1.1.0"));
         // Empty affected_versions -> conservative match
         assert!(is_version_affected("1.0.0", ""));
+    }
+
+    #[test]
+    fn test_osv_page_token_serde() {
+        let mut query = OsvEcosystemQuery {
+            package: Some(OsvPackageQuery {
+                purl: Some("pkg:npm/lodash".into()),
+                name: None,
+                ecosystem: None,
+            }),
+            page_token: None,
+        };
+        let first = serde_json::to_value(&query).unwrap();
+        assert!(first.get("page_token").is_none());
+        query.page_token = Some("abc".into());
+        let next = serde_json::to_value(&query).unwrap();
+        assert_eq!(next["page_token"], "abc");
+
+        let page: OsvResponse =
+            serde_json::from_str(r#"{"vulns":[],"next_page_token":"tok"}"#).unwrap();
+        assert_eq!(page.next_page_token.as_deref(), Some("tok"));
+        let last: OsvResponse = serde_json::from_str("{}").unwrap();
+        assert!(last.next_page_token.is_none());
+    }
+
+    #[test]
+    fn test_record_update_failed_keeps_last_updated() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        // Never completed: a failed update must not set last_updated.
+        record_update(&conn, false, "2026-01-01T00:00:00+00:00").unwrap();
+        assert_eq!(get_metadata(&conn, "last_updated"), None);
+        assert_eq!(get_metadata(&conn, "source").as_deref(), Some("OSV.dev"));
+
+        // A complete update sets it.
+        record_update(&conn, true, "2026-01-02T00:00:00+00:00").unwrap();
+        assert_eq!(
+            get_metadata(&conn, "last_updated").as_deref(),
+            Some("2026-01-02T00:00:00+00:00")
+        );
+
+        // A later failed update keeps the last complete date.
+        let count = record_update(&conn, false, "2026-01-03T00:00:00+00:00").unwrap();
+        assert_eq!(
+            get_metadata(&conn, "last_updated").as_deref(),
+            Some("2026-01-02T00:00:00+00:00")
+        );
+        assert_eq!(count, 0);
+        assert_eq!(get_metadata(&conn, "record_count").as_deref(), Some("0"));
     }
 
     #[test]

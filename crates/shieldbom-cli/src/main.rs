@@ -49,7 +49,25 @@ mod commands {
 
         // DB staleness check (offline mode only; online mode uses live APIs)
         if args.offline {
+            let db_path = db::default_db_path()?;
+            if !db_path.exists() {
+                eprintln!(
+                    "Error: Local vulnerability database not found at {}.\n\
+                     Run 'shieldbom db update' first.",
+                    db_path.display()
+                );
+                std::process::exit(2);
+            }
             match db::staleness_days() {
+                None if !args.allow_stale => {
+                    eprintln!(
+                        "Error: The local vulnerability database at {} has no record of a \
+                         complete update.\n\
+                         Run 'shieldbom db update', or pass --allow-stale to use it anyway.",
+                        db_path.display()
+                    );
+                    std::process::exit(2);
+                }
                 Some(days) if days >= 30 && !args.allow_stale => {
                     eprintln!(
                         "Error: Vulnerability database is {days} days old (last updated >30 days ago).\n\
@@ -269,9 +287,34 @@ mod commands {
         match args.command {
             DbCommands::Update => {
                 eprintln!("Updating vulnerability database...");
-                shieldbom_core::db::update().await?;
-                eprintln!("Database updated successfully.");
-                Ok(())
+                let report = shieldbom_core::db::update().await?;
+                eprintln!(
+                    "\n{} records fetched, {} records in database.",
+                    report.fetched, report.record_count
+                );
+                if report.is_complete() {
+                    eprintln!("Database updated successfully.");
+                    return Ok(());
+                }
+                eprintln!(
+                    "Error: {} of {} lookups failed, so the database is NOT up to date:",
+                    report.failed.len(),
+                    report.queried
+                );
+                for (package, reason) in &report.failed {
+                    eprintln!("  {package}: {reason}");
+                }
+                match &report.last_updated {
+                    Some(t) => eprintln!(
+                        "The last complete update ({t}) is kept as the database date. \
+                         Run 'shieldbom db update' again."
+                    ),
+                    None => eprintln!(
+                        "The database has never been updated completely. \
+                         Run 'shieldbom db update' again."
+                    ),
+                }
+                std::process::exit(2);
             }
             DbCommands::Info => {
                 let info = shieldbom_core::db::info()?;

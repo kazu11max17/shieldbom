@@ -20,6 +20,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CycloneDX XML: whitespace around a value is now removed also when it comes from a CDATA
   section or a character reference (for example `<name><![CDATA[ openssl ]]></name>` or
   `&#x20;`). In 0.3.6 and earlier, such values matched no vulnerabilities.
+- `shieldbom db update` no longer reports success when lookups fail. If any OSV.dev lookup
+  fails (for example, no network), it lists the failures and exits with status 2, and the
+  database keeps the date of its last complete update. In 0.3.6 and earlier, a failed update
+  printed "Database updated successfully." and marked the database as fresh, so
+  `scan --offline` could run on old or empty data without a warning. A database that a
+  failed update in 0.3.6 or earlier marked as fresh keeps that date until the next complete
+  update, so run `shieldbom db update` once after upgrading.
+- `shieldbom scan --offline` now exits with status 2 when the local database does not exist
+  (it exited with 1, the same status as "vulnerabilities found"), or when the database has no
+  record of a complete update (pass `--allow-stale` to use it anyway).
+- `shieldbom db update` no longer sends ecosystem-wide queries, which OSV.dev rejects
+  (`HTTP 400`) on every run.
+- `shieldbom db update` now reads every page of an OSV.dev result. Earlier versions read
+  only the first page; the packages it fetches did not return more than one page in our
+  tests.
 
 ## [0.3.6] - 2026-12-16
 

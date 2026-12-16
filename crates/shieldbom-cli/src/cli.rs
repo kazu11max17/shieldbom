@@ -62,7 +62,8 @@ pub struct ScanArgs {
     #[arg(long)]
     pub db: Option<PathBuf>,
 
-    /// Allow scanning with a stale local database (suppresses the >30 day error)
+    /// Allow scanning with a stale local database (more than 30 days old, or never
+    /// updated completely)
     #[arg(long)]
     pub allow_stale: bool,
 
