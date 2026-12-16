@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- quick-xml 0.36 → 0.42, which fixes RUSTSEC-2026-0194 (quadratic time on tags with many
+  attributes) and RUSTSEC-2026-0195 (unbounded memory for namespace declarations). CycloneDX
+  XML files with more than 128 namespace bindings in scope are now rejected as a parse error
+  (a limit set by quick-xml).
+
+### Fixed
+- CycloneDX XML: whitespace around a value is now removed also when it comes from a CDATA
+  section or a character reference (for example `<name><![CDATA[ openssl ]]></name>` or
+  `&#x20;`). In 0.3.6 and earlier, such values matched no vulnerabilities.
+
 ## [0.3.6] - 2026-12-16
 
 ### Security

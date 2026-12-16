@@ -115,7 +115,7 @@ pub fn parse_json(content: &str) -> Result<ParsedSbom> {
 }
 
 pub fn parse_xml(content: &str) -> Result<ParsedSbom> {
-    // Security: quick-xml 0.36 does not support DTD processing or external entity
+    // Security: quick-xml does not support DTD processing or external entity
     // expansion, making it inherently safe against XXE and Billion Laughs attacks.
     // As defense-in-depth we also reject documents containing DOCTYPE declarations
     // and enforce a maximum input size.
@@ -143,8 +143,12 @@ pub fn parse_xml(content: &str) -> Result<ParsedSbom> {
         .into());
     }
 
-    let doc: CdxXmlDocument = quick_xml::de::from_str(content)
-        .map_err(|e| crate::errors::ShieldBomError::ParseError(format!("CycloneDX XML: {e}")))?;
+    let doc: CdxXmlDocument = quick_xml::de::from_str(content).map_err(|e| {
+        crate::errors::ShieldBomError::ParseError(format!(
+            "CycloneDX XML: {}",
+            xml_error_message(&e)
+        ))
+    })?;
 
     let format = xml_format(
         doc.spec_version
@@ -163,15 +167,15 @@ pub fn parse_xml(content: &str) -> Result<ParsedSbom> {
                 .map(|l| l.license)
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|l| l.id.or(l.name))
+                .filter_map(|l| xml_text(l.id).or(xml_text(l.name)))
                 .collect();
 
             Component {
-                name: super::sanitize_component_name(&c.name),
-                version: c.version.unwrap_or_default(),
-                supplier: c.supplier.and_then(|s| s.name),
-                cpe: c.cpe,
-                purl: c.purl,
+                name: super::sanitize_component_name(c.name.trim()),
+                version: xml_text(c.version).unwrap_or_default(),
+                supplier: c.supplier.and_then(|s| xml_text(s.name)),
+                cpe: xml_text(c.cpe),
+                purl: xml_text(c.purl),
                 licenses,
                 hashes: Vec::new(),
                 source_format: format,
@@ -183,6 +187,27 @@ pub fn parse_xml(content: &str) -> Result<ParsedSbom> {
         format_detected: format,
         components,
     })
+}
+
+/// The parse error to show to the user. quick-xml's own message for too many
+/// namespace bindings suggests a library call, which a CLI user cannot make.
+fn xml_error_message(e: &quick_xml::DeError) -> String {
+    use quick_xml::name::NamespaceError;
+    if let quick_xml::DeError::InvalidXml(quick_xml::Error::Namespace(
+        NamespaceError::TooManyBindings(limit),
+    )) = e
+    {
+        return format!("too many namespace declarations (more than {limit} in scope)");
+    }
+    e.to_string()
+}
+
+/// Text content as written in the XML, without the surrounding whitespace.
+///
+/// quick-xml 0.36 trimmed text content; 0.38 and later keep it, so a pretty-printed
+/// `<name>\n  openssl\n</name>` would otherwise not match any vulnerability.
+fn xml_text(s: Option<String>) -> Option<String> {
+    s.map(|v| v.trim().to_string())
 }
 
 fn convert_cdx_component(c: CdxComponent, format: SourceFormat) -> Component {
@@ -365,6 +390,85 @@ mod tests {
             assert_eq!(sbom.components.len(), 1, "specVersion {spec}");
             assert_eq!(sbom.components[0].source_format, expected);
         }
+    }
+
+    #[test]
+    fn parse_xml_trims_text_content() {
+        // Pretty-printed values: the whitespace around the text is not part of it.
+        let xml = r#"<?xml version="1.0"?>
+<bom xmlns="http://cyclonedx.org/schema/bom/1.5" version="1">
+  <components>
+    <component type="library">
+      <supplier><name>
+        OpenSSL Project
+      </name></supplier>
+      <name>
+        openssl
+      </name>
+      <version>  1.0.1f  </version>
+      <purl> pkg:generic/openssl@1.0.1f </purl>
+      <cpe>
+        cpe:2.3:a:openssl:openssl:1.0.1f:*:*:*:*:*:*:*
+      </cpe>
+      <licenses>
+        <license><id> OpenSSL </id></license>
+        <license><name>
+          Custom License
+        </name></license>
+      </licenses>
+    </component>
+  </components>
+</bom>"#;
+        let sbom = parse_xml(xml).unwrap();
+        let c = &sbom.components[0];
+        assert_eq!(c.name, "openssl");
+        assert_eq!(c.version, "1.0.1f");
+        assert_eq!(c.supplier.as_deref(), Some("OpenSSL Project"));
+        assert_eq!(c.purl.as_deref(), Some("pkg:generic/openssl@1.0.1f"));
+        assert_eq!(
+            c.cpe.as_deref(),
+            Some("cpe:2.3:a:openssl:openssl:1.0.1f:*:*:*:*:*:*:*")
+        );
+        assert_eq!(c.licenses, vec!["OpenSSL", "Custom License"]);
+    }
+
+    #[test]
+    fn parse_xml_trims_cdata_and_character_references() {
+        let xml = r#"<bom xmlns="http://cyclonedx.org/schema/bom/1.5"><components>
+<component type="library"><name><![CDATA[  openssl  ]]></name>
+<version>&#x20;1.0.1f&#x0A;</version>
+<purl>pkg:generic/openssl@1.0.1f?download_url=https://example.com/a&amp;b</purl>
+</component></components></bom>"#;
+        let sbom = parse_xml(xml).unwrap();
+        let c = &sbom.components[0];
+        assert_eq!(c.name, "openssl");
+        assert_eq!(c.version, "1.0.1f");
+        assert_eq!(
+            c.purl.as_deref(),
+            Some("pkg:generic/openssl@1.0.1f?download_url=https://example.com/a&b")
+        );
+    }
+
+    #[test]
+    fn parse_xml_too_many_namespaces_is_a_plain_error() {
+        let decls: String = (0..200)
+            .map(|i| format!(r#" xmlns:p{i}="urn:x{i}""#))
+            .collect();
+        let xml = format!(
+            r#"<bom xmlns="http://cyclonedx.org/schema/bom/1.5"{decls}><components/></bom>"#
+        );
+        let msg = parse_xml(&xml).unwrap_err().to_string();
+        assert!(msg.contains("too many namespace declarations"), "{msg}");
+        assert!(!msg.contains("NamespaceResolver"), "{msg}");
+    }
+
+    #[test]
+    fn parse_xml_whitespace_only_version_is_empty() {
+        let xml = r#"<bom xmlns="http://cyclonedx.org/schema/bom/1.5"><components>
+<component type="library"><name>zlib</name><version>
+</version></component></components></bom>"#;
+        let sbom = parse_xml(xml).unwrap();
+        assert_eq!(sbom.components[0].version, "");
     }
 
     #[test]
