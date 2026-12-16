@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-16
+
+### Security
+- Updated dependencies to their latest semver-compatible versions, including rustls 0.23.49,
+  rustls-webpki 0.103.17, hyper 1.13, tokio 1.54 and serde_json 1.0.157. `cargo audit` now
+  reports 3 vulnerabilities instead of 26. The remaining ones are in quick-xml 0.36
+  (RUSTSEC-2026-0194, RUSTSEC-2026-0195) and libsqlite3-sys 0.28 (RUSTSEC-2026-0459); fixing
+  them needs major upgrades, which will come in a later release. Thanks to
+  @Pierre-Gronau-ndaal for pointing out the advisories in
+  [#3](https://github.com/kazu11max17/shieldbom/pull/3); the update itself was done here
+  with `cargo update`.
+
 ## [0.3.5] - 2026-12-10
 
 ### Fixed
