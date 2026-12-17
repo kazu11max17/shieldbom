@@ -183,13 +183,13 @@ const STATUS_FAIL: &str = "Fail";
 const STATUS_REVIEW: &str = "Review";
 const STATUS_NA: &str = "N/A";
 
-/// Evidence sentence for findings NVD's data cannot confirm.
+/// Evidence sentence for findings the vulnerability data cannot confirm.
 fn unconfirmed_note(count: usize) -> String {
     if count == 0 {
         return String::new();
     }
     format!(
-        " {count} finding(s) are unconfirmed: it could not be confirmed from NVD's data whether this version is affected (the CVE has not been analysed, i.e. awaiting analysis or deferred, its version range could not be compared, or NVD lists it only for a similarly named product); each must be checked for applicability."
+        " {count} finding(s) are unconfirmed: the vulnerability data could not confirm whether this version is affected (from NVD: the CVE has not been analysed, i.e. awaiting analysis or deferred, its version range could not be compared, or NVD lists it only for a similarly named product; from the offline database: the version could not be compared with the record's affected versions); each must be checked for applicability."
     )
 }
 

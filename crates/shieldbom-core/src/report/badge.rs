@@ -86,6 +86,7 @@ mod tests {
             scan_gaps: Vec::new(),
             offline: false,
             unverified: Vec::new(),
+            not_in_snapshot: Vec::new(),
             timestamp: chrono::Utc::now(),
             stats: AnalysisStats {
                 total_components: 0,

@@ -12,7 +12,7 @@
   <img src="assets/demo.gif" alt="ShieldBOM demo" width="800" />
 </p>
 
-ShieldBOM parses SBOM files (SPDX, CycloneDX), matches components against known vulnerabilities, and detects license conflicts -- all from a single binary that works offline. Built for embedded and IoT teams who deal with C/C++ supply chains, cross-compiled dependencies, and air-gapped build environments.
+ShieldBOM parses SBOM files (SPDX, CycloneDX), matches components against known vulnerabilities, and detects license conflicts -- all from a single binary. Built for embedded and IoT teams who deal with C/C++ supply chains, cross-compiled dependencies, and restricted build environments. An optional offline mode scans against a local snapshot with limited coverage (see Quick Start).
 
 ## Features
 
@@ -20,7 +20,7 @@ ShieldBOM parses SBOM files (SPDX, CycloneDX), matches components against known 
 - **Vulnerability matching** -- OSV.dev by PURL, NVD by CPE or keyword, with CVSS severity and the CISA KEV catalogue. In online scans, lookups that failed or were not possible are reported as such, never as "no vulnerabilities" (offline scans cover less; see Quick Start)
 - **License conflict detection** -- Flags known-incompatible combinations (e.g., GPL-3.0 + proprietary)
 - **Multiple output formats** -- Human-readable table, JSON, SARIF 2.1.0, HTML, and an EU CRA readiness report
-- **Offline-first** -- Download a vulnerability DB snapshot once, scan without network access (covers less than an online scan; see Quick Start)
+- **Offline mode** -- Download a vulnerability DB snapshot with `shieldbom db update`, then scan without network access. The snapshot covers only a fixed set of packages (no C/C++ components today); components outside it are listed as not in the snapshot (see Quick Start)
 - **Single binary** -- No runtime dependencies; works on Linux, macOS, and Windows
 - **Non-zero exit codes** -- Fails the build when policy violations are found (severity threshold configurable)
 
@@ -72,7 +72,7 @@ Format: SPDX 2.3 (JSON)
 Components: 9
 
   15 Critical  43 High  44 Medium  7 Low
-  21 of the 114 findings are unconfirmed (it could not be confirmed from NVD's data whether this version is affected); check whether they apply.
+  21 of the 114 findings are unconfirmed (the vulnerability data could not confirm whether this version is affected); check whether they apply.
 
 Vulnerabilities
 --------------------------------------------------------------------------------
@@ -100,14 +100,16 @@ NVD is rate-limited: about 6.5 seconds per component without an API key. Set `SH
 
 **In online scans, a failed lookup is never reported as "no vulnerabilities".** If any lookup fails (network error, rate limit, API error, result set too large to read completely) or a component cannot be queried, the scan is marked `SCAN INCOMPLETE` in every output format, the affected components are listed (the first 50 in reports, the first 10 on stderr, with a count of the rest), the exit code is 2, and the CRA report does not issue `PASS` for the vulnerability item. In SARIF this is reported as `invocations[].executionSuccessful: false` with a notification for each listed failed lookup.
 
-This does not apply to `--offline`. An offline scan only knows what is in the local database snapshot, does not consult the CISA KEV catalogue, and does not mark components the snapshot has no data for (`pkg:generic` components are typically among them). Offline HTML and CRA reports and the badge say so instead of showing a clean result. Treat a clean offline result as "nothing found in the snapshot", not as a complete scan. The CRA report never issues `PASS` for the vulnerability item from an offline scan.
+This does not apply to `--offline`. An offline scan only knows what is in the local database snapshot and does not consult the CISA KEV catalogue or NVD. The snapshot holds the OSV.dev records of the packages `shieldbom db update` queries: 16 general-purpose packages from crates.io, PyPI, npm, Maven and Go (for example `pkg:cargo/openssl`, `pkg:npm/lodash`, `pkg:maven/org.apache.logging.log4j/log4j-core`). It has no C/C++ components: `pkg:generic`, `pkg:conan`, distribution packages and components without a PURL are not in it. A component is matched only when its PURL names exactly the same package as the record (the `openssl` crate is not the `pkg:generic/openssl` library), and only when its version is in the affected range; when the version cannot be compared with the record's data, the finding is marked unconfirmed. Components that are not in the snapshot are not checked; they are listed on stderr and in the JSON output (`not_in_snapshot`). Offline HTML and CRA reports and the badge do not show a clean result. Treat a clean offline result as "nothing found in the snapshot", not as a complete scan. The CRA report never issues `PASS` for the vulnerability item from an offline scan.
 
 For offline/air-gapped environments:
 
 ```bash
-shieldbom db update           # Download vulnerability DB (once)
+shieldbom db update           # Download the snapshot (refresh it regularly)
 shieldbom scan --offline product.spdx.json
 ```
+
+`scan --offline` warns when the snapshot is 7 or more days old and stops at 30 days unless `--allow-stale` is given. A database created by ShieldBOM 0.3.7 or earlier cannot be used for offline scans; run `shieldbom db update` once after upgrading. To move a snapshot to another machine, use `shieldbom db export` and `shieldbom db import`; only import a database you exported yourself, because its contents decide what an offline scan reports.
 
 ## Usage
 
@@ -126,8 +128,6 @@ shieldbom scan product.cdx.xml --format sarif > results.sarif
 # Only fail on critical/high severity
 shieldbom scan product.cdx.json --severity high
 
-# Fully offline scan with a specific DB path
-shieldbom scan product.spdx.json --offline --db /path/to/vuln.db
 ```
 
 ### `validate` -- Check SBOM format and completeness
@@ -174,7 +174,7 @@ Most SCA tools are built for web applications and container ecosystems. If you w
 - **Air-gapped environments are common.** Factory build servers, automotive CI systems, and classified environments cannot phone home to a cloud API on every build.
 - **Cost is a barrier.** Commercial tools with real embedded coverage are priced for large enterprises. ShieldBOM's core functionality is free and open source.
 
-ShieldBOM is built for this reality: offline-first, single binary, no runtime dependencies, and focused on the formats and workflows embedded teams actually use.
+ShieldBOM is built for this reality: a single binary with no runtime dependencies, focused on the formats and workflows embedded teams actually use. For restricted networks it offers an offline mode, but its local snapshot currently covers only a small set of general-purpose packages and no C/C++ components, so offline results are partial (see Quick Start).
 
 ### EU Cyber Resilience Act (CRA)
 

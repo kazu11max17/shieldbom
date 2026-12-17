@@ -220,6 +220,11 @@ pub struct AnalysisReport {
     /// but such a result cannot support a Pass.
     #[serde(default)]
     pub unverified: Vec<String>,
+    /// Offline scans: components the local database snapshot has no data for
+    /// (no PURL, or a package `db update` does not download). They were not
+    /// checked for vulnerabilities.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_in_snapshot: Vec<String>,
 }
 
 /// A vulnerability lookup that did not produce a trustworthy answer.
@@ -269,7 +274,14 @@ impl AnalysisReport {
             scan_gaps: Vec::new(),
             offline: false,
             unverified: Vec::new(),
+            not_in_snapshot: Vec::new(),
         }
+    }
+
+    /// Records components an offline scan could not check.
+    pub fn with_not_in_snapshot(mut self, not_in_snapshot: Vec<String>) -> Self {
+        self.not_in_snapshot = not_in_snapshot;
+        self
     }
 
     /// Records components whose "no findings" result cannot be trusted.
@@ -458,6 +470,20 @@ mod tests {
         let back: AnalysisReport = serde_json::from_value(json).unwrap();
         assert_eq!(back.scan_gaps, vec![gap]);
         assert!(back.offline);
+    }
+
+    #[test]
+    fn test_not_in_snapshot_serialized_only_when_present() {
+        let json = serde_json::to_value(empty_report()).unwrap();
+        assert!(json.get("not_in_snapshot").is_none());
+
+        let report = empty_report()
+            .with_offline(true)
+            .with_not_in_snapshot(vec!["openssl@3.0.1".to_string()]);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["not_in_snapshot"][0], "openssl@3.0.1");
+        let back: AnalysisReport = serde_json::from_value(json).unwrap();
+        assert_eq!(back.not_in_snapshot, vec!["openssl@3.0.1".to_string()]);
     }
 
     // Reports stored by older versions have no `scan_gaps` field.

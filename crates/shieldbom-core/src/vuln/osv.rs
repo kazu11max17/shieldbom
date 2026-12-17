@@ -36,15 +36,17 @@ struct OsvResponse {
     next_page_token: Option<String>,
 }
 
+/// One OSV record, as returned by the query API and as stored in the local
+/// database (`db update` keeps the raw JSON and parses it with this type).
 #[derive(Debug, Deserialize)]
-struct OsvVuln {
-    id: String,
+pub(crate) struct OsvVuln {
+    pub(crate) id: String,
     #[serde(default)]
     summary: String,
     #[serde(default)]
     severity: Vec<OsvSeverity>,
     #[serde(default)]
-    affected: Vec<OsvAffected>,
+    pub(crate) affected: Vec<OsvAffected>,
     #[serde(default)]
     aliases: Vec<String>,
 }
@@ -56,26 +58,41 @@ struct OsvSeverity {
     score: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct OsvAffected {
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct OsvAffected {
     #[serde(default)]
-    ranges: Vec<OsvRange>,
+    pub(crate) package: Option<OsvAffectedPackage>,
+    #[serde(default)]
+    pub(crate) ranges: Vec<OsvRange>,
+    /// Versions listed explicitly as affected.
+    #[serde(default)]
+    pub(crate) versions: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct OsvRange {
-    #[allow(dead_code)]
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct OsvAffectedPackage {
+    /// OSV ecosystem name (`PyPI`, `Maven`, ...); decides how versions of
+    /// ECOSYSTEM ranges are ordered.
+    #[serde(default)]
+    pub(crate) ecosystem: Option<String>,
+    #[serde(default)]
+    pub(crate) purl: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct OsvRange {
+    /// `SEMVER`, `ECOSYSTEM` or `GIT`.
     #[serde(rename = "type")]
-    range_type: Option<String>,
+    pub(crate) range_type: Option<String>,
     #[serde(default)]
-    events: Vec<OsvEvent>,
+    pub(crate) events: Vec<OsvEvent>,
 }
 
-#[derive(Debug, Deserialize)]
-struct OsvEvent {
-    #[allow(dead_code)]
-    introduced: Option<String>,
-    fixed: Option<String>,
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct OsvEvent {
+    pub(crate) introduced: Option<String>,
+    pub(crate) fixed: Option<String>,
+    pub(crate) last_affected: Option<String>,
 }
 
 /// True when the PURL carries its own version (`pkg:type/ns/name@version`).
@@ -116,7 +133,7 @@ fn without_qualifier(purl: &str, key: &str) -> String {
 }
 
 /// Decodes `%XX` escapes; invalid escapes are kept as written.
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -137,6 +154,87 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Splits a PURL into its type and its path (`namespace/name@version`), with
+/// the `pkg:` scheme, qualifiers and subpath removed. The type is lowercased.
+fn purl_type_and_path(purl: &str) -> Option<(String, &str)> {
+    let purl = purl.trim();
+    let rest = purl
+        .get(..4)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("pkg:"))
+        .map(|_| &purl[4..])?;
+    // The spec tolerates (and ignores) slashes after the scheme.
+    let rest = rest.trim_start_matches('/');
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (ty, path) = rest[..end].split_once('/')?;
+    if ty.is_empty() {
+        return None;
+    }
+    Some((ty.to_ascii_lowercase(), path.trim_matches('/')))
+}
+
+/// The last path segment split into (name, version). The version separator
+/// is the last '@' in that segment; a leading '@' is an unencoded npm scope.
+fn split_version(last: &str) -> (&str, Option<&str>) {
+    match last.rfind('@') {
+        Some(i) if i > 0 => (&last[..i], Some(&last[i + 1..])),
+        _ => (last, None),
+    }
+}
+
+/// The package identity of a PURL: `pkg:type/namespace/name`, without
+/// version, qualifiers or subpath. Namespace and name are percent-decoded,
+/// and lowercased (PyPI also `_` to `-`) for the types whose PURL spec says
+/// so. Two PURLs name the same package exactly when their keys are equal.
+/// Returns `None` when the PURL has no type or no name.
+pub(crate) fn package_key(purl: &str) -> Option<String> {
+    let (ty, path) = purl_type_and_path(purl)?;
+    let mut raw: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    // Split the version off the raw segment, before decoding, so an encoded
+    // '@' (`%40`) stays part of the name (as in `purl_version`).
+    let (raw_name, _) = split_version(raw.pop()?);
+    let mut segments: Vec<String> = raw.into_iter().map(percent_decode).collect();
+    let mut name = percent_decode(raw_name);
+    if name.is_empty() {
+        return None;
+    }
+    // Types whose namespace and name are case-insensitive per the PURL spec.
+    if matches!(
+        ty.as_str(),
+        "alpm" | "apk" | "bitbucket" | "composer" | "deb" | "github" | "hex" | "pypi"
+    ) {
+        name = name.to_lowercase();
+        for s in &mut segments {
+            *s = s.to_lowercase();
+        }
+    }
+    if ty == "pypi" {
+        // PEP 503: runs of '-', '_' and '.' are equivalent.
+        let mut normalized = String::with_capacity(name.len());
+        for c in name.chars() {
+            if matches!(c, '-' | '_' | '.') {
+                if !normalized.ends_with('-') {
+                    normalized.push('-');
+                }
+            } else {
+                normalized.push(c);
+            }
+        }
+        name = normalized;
+    }
+    segments.push(name);
+    Some(format!("pkg:{ty}/{}", segments.join("/")))
+}
+
+/// The decoded version carried by a PURL, if any.
+pub(crate) fn purl_version(purl: &str) -> Option<String> {
+    let (_, path) = purl_type_and_path(purl)?;
+    let last = path.rsplit('/').next()?;
+    split_version(last)
+        .1
+        .map(percent_decode)
+        .filter(|v| !v.is_empty())
 }
 
 /// The decoded value of the `upstream` qualifier (the Debian source package,
@@ -339,10 +437,25 @@ pub async fn query_batch(components: &[&Component]) -> Result<(Vec<VulnMatch>, V
     Ok((results, gaps))
 }
 
-fn convert_osv_vuln(vuln: &OsvVuln, component: &Component) -> VulnMatch {
+/// Converts an OSV record into a finding for `component`. Shared by the online
+/// lookup and the local database (`db::lookup_offline`), so both report the
+/// same severity, fixed version and ID.
+pub(crate) fn convert_osv_vuln(vuln: &OsvVuln, component: &Component) -> VulnMatch {
+    let entries: Vec<&OsvAffected> = vuln.affected.iter().collect();
+    convert_osv_entries(vuln, &entries, component)
+}
+
+/// Like [`convert_osv_vuln`], but takes the fixed and affected versions only
+/// from `entries` (the record's `affected` entries for the component's own
+/// package), so another package's versions are not reported.
+pub(crate) fn convert_osv_entries(
+    vuln: &OsvVuln,
+    entries: &[&OsvAffected],
+    component: &Component,
+) -> VulnMatch {
     let (severity, cvss_score) = extract_severity(vuln);
-    let fixed_version = extract_fixed_version(vuln);
-    let affected_versions = extract_affected_versions(vuln);
+    let fixed_version = extract_fixed_version(entries);
+    let affected_versions = extract_affected_versions(entries);
 
     // Use CVE alias as the ID if available, otherwise use the OSV ID.
     // This enables proper deduplication with NVD results.
@@ -370,11 +483,11 @@ fn convert_osv_vuln(vuln: &OsvVuln, component: &Component) -> VulnMatch {
 }
 
 /// Extract structured affected version information from OSV affected ranges.
-fn extract_affected_versions(vuln: &OsvVuln) -> AffectedVersions {
+fn extract_affected_versions(entries: &[&OsvAffected]) -> AffectedVersions {
     let mut ranges = Vec::new();
     let mut display_parts = Vec::new();
 
-    for affected in &vuln.affected {
+    for affected in entries {
         for range in &affected.ranges {
             let mut introduced: Option<String> = None;
             let mut fixed: Option<String> = None;
@@ -581,8 +694,8 @@ fn roundup(val: f64) -> f64 {
     rounded.clamp(0.0, 10.0)
 }
 
-fn extract_fixed_version(vuln: &OsvVuln) -> Option<String> {
-    for affected in &vuln.affected {
+fn extract_fixed_version(entries: &[&OsvAffected]) -> Option<String> {
+    for affected in entries {
         for range in &affected.ranges {
             for event in &range.events {
                 if let Some(fixed) = &event.fixed {
@@ -603,6 +716,89 @@ mod tests {
     use super::*;
 
     // -- CVSS vector string parsing tests --
+
+    #[test]
+    fn test_package_key() {
+        let k = |p: &str| package_key(p);
+        assert_eq!(
+            k("pkg:npm/lodash@4.17.15").as_deref(),
+            Some("pkg:npm/lodash")
+        );
+        assert_eq!(k("pkg:npm/lodash").as_deref(), Some("pkg:npm/lodash"));
+        assert_eq!(
+            k("pkg:npm/lodash.merge@4.6.0").as_deref(),
+            Some("pkg:npm/lodash.merge")
+        );
+        // Scheme and type are case-insensitive; qualifiers and subpath dropped.
+        assert_eq!(
+            k("PKG:Cargo/openssl@0.10.40?foo=bar#src").as_deref(),
+            Some("pkg:cargo/openssl")
+        );
+        assert_eq!(
+            k("pkg://cargo/openssl").as_deref(),
+            Some("pkg:cargo/openssl")
+        );
+        // Ecosystems differ.
+        assert_ne!(
+            k("pkg:generic/openssl@3.0.1"),
+            k("pkg:cargo/openssl@0.10.40")
+        );
+        // npm scopes, encoded or not.
+        assert_eq!(
+            k("pkg:npm/%40angular/core@16.0.0").as_deref(),
+            Some("pkg:npm/@angular/core")
+        );
+        assert_eq!(
+            k("pkg:npm/@angular/core@16.0.0").as_deref(),
+            Some("pkg:npm/@angular/core")
+        );
+        // Percent-decoding of name and namespace.
+        assert_eq!(
+            k("pkg:maven/org.apache.logging.log4j/log4j%2Dcore@2.14.1").as_deref(),
+            Some("pkg:maven/org.apache.logging.log4j/log4j-core")
+        );
+        assert_eq!(
+            k("pkg:golang/golang.org/x/net@v0.17.0").as_deref(),
+            Some("pkg:golang/golang.org/x/net")
+        );
+        // PyPI: case-insensitive, '_' is '-'.
+        assert_eq!(k("pkg:pypi/Django@4.2").as_deref(), Some("pkg:pypi/django"));
+        assert_eq!(
+            k("pkg:pypi/typing_extensions").as_deref(),
+            Some("pkg:pypi/typing-extensions")
+        );
+        // Case is kept where the spec does not fold it.
+        assert_eq!(k("pkg:maven/Org.X/Y").as_deref(), Some("pkg:maven/Org.X/Y"));
+        assert_eq!(
+            k("pkg:pypi/Zope.Interface__x"),
+            k("pkg:pypi/zope-interface-x")
+        );
+        // An encoded '@' is part of the name, not a version separator.
+        assert_eq!(k("pkg:generic/a%40b").as_deref(), Some("pkg:generic/a@b"));
+        assert_eq!(
+            k("pkg:generic/a%40b@1.0").as_deref(),
+            Some("pkg:generic/a@b")
+        );
+        // No name, no type, not a PURL.
+        assert_eq!(k("pkg:npm/"), None);
+        assert_eq!(k("pkg:npm"), None);
+        assert_eq!(k("openssl"), None);
+        assert_eq!(k("pkg:é"), None);
+    }
+
+    #[test]
+    fn test_purl_version() {
+        assert_eq!(
+            purl_version("pkg:npm/lodash@4.17.15").as_deref(),
+            Some("4.17.15")
+        );
+        assert_eq!(purl_version("pkg:npm/@angular/core").as_deref(), None);
+        assert_eq!(purl_version("pkg:cargo/time@").as_deref(), None);
+        assert_eq!(
+            purl_version("pkg:deb/debian/curl@7.88.1-10%2Bdeb12u5?arch=amd64").as_deref(),
+            Some("7.88.1-10+deb12u5")
+        );
+    }
 
     #[test]
     fn test_purl_has_version() {

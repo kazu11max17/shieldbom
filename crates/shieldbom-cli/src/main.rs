@@ -58,6 +58,28 @@ mod commands {
                 );
                 std::process::exit(2);
             }
+            match db::db_state(&db_path) {
+                db::DbState::Current => {}
+                db::DbState::Outdated => {
+                    eprintln!(
+                        "Error: The local vulnerability database at {} was created by an \
+                         older version of ShieldBOM (or is not a ShieldBOM database) and \
+                         cannot be used by this version.\n\
+                         Run 'shieldbom db update' to rebuild it.",
+                        db_path.display()
+                    );
+                    std::process::exit(2);
+                }
+                db::DbState::Unreadable => {
+                    eprintln!(
+                        "Error: {} is not a readable ShieldBOM database (not SQLite, or \
+                         damaged).\n\
+                         Remove or replace that file, then run 'shieldbom db update'.",
+                        db_path.display()
+                    );
+                    std::process::exit(2);
+                }
+            }
             match db::staleness_days() {
                 None if !args.allow_stale => {
                     eprintln!(
@@ -106,15 +128,20 @@ mod commands {
             std::process::exit(2);
         }
 
-        let (vulns, scan_gaps, unverified) = if args.offline {
-            (
-                vuln::match_offline(&sbom.components).await?,
-                Vec::new(),
-                Vec::new(),
-            )
+        let (vulns, scan_gaps, unverified, not_in_snapshot) = if args.offline {
+            // A failed lookup must not look like an ordinary exit 1 ("issues
+            // found"): the scan did not complete.
+            let lookup = match vuln::match_offline(&sbom.components).await {
+                Ok(lookup) => lookup,
+                Err(e) => {
+                    eprintln!("Error: offline lookup failed: {e:#}");
+                    std::process::exit(2);
+                }
+            };
+            (lookup.vulns, Vec::new(), Vec::new(), lookup.not_in_snapshot)
         } else {
             let outcome = vuln::match_vulnerabilities(&sbom.components, args.nvd).await?;
-            (outcome.vulns, outcome.gaps, outcome.unverified)
+            (outcome.vulns, outcome.gaps, outcome.unverified, Vec::new())
         };
         eprintln!("Found {} vulnerabilities", vulns.len());
         warn_scan_gaps(&scan_gaps);
@@ -127,11 +154,19 @@ mod commands {
                 shieldbom_core::report::summarize_names(&unverified)
             );
         }
+        if !not_in_snapshot.is_empty() {
+            eprintln!(
+                "Note: {} component(s) are not in the local database snapshot and were not \
+                 checked for vulnerabilities: {}",
+                not_in_snapshot.len(),
+                shieldbom_core::report::summarize_names(&not_in_snapshot)
+            );
+        }
         if args.offline {
             eprintln!(
                 "Note: offline scan. Only the local database snapshot was consulted and the \
-                 CISA KEV catalogue was not checked. Components the snapshot has no data for \
-                 are not flagged, so a clean result is not a complete scan."
+                 CISA KEV catalogue was not checked. The snapshot covers only the packages \
+                 'shieldbom db update' downloads, so a clean result is not a complete scan."
             );
         }
 
@@ -147,7 +182,8 @@ mod commands {
         )
         .with_scan_gaps(scan_gaps)
         .with_offline(args.offline)
-        .with_unverified(unverified);
+        .with_unverified(unverified)
+        .with_not_in_snapshot(not_in_snapshot);
 
         let severity = args.severity_threshold();
         let product = args.product_metadata();

@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `scan --offline` no longer matches components across ecosystems or by name prefix. In 0.3.7
+  and earlier, a component was matched to every record whose package had the same name, so
+  `pkg:generic/openssl` received the advisories for the Rust `openssl` crate, and
+  `pkg:npm/lodash` also received those for `lodash.merge`. A component is now matched only to
+  records for exactly the same package (PURL type, namespace and name).
+- `scan --offline` now checks the component version against the affected version ranges of
+  each record. In 0.3.7 and earlier, records without an explicit version list were reported
+  for every version. When a version cannot be compared with the record's data (for example
+  an unusual version string, or only commit ranges), the finding is marked unconfirmed.
+- Offline findings now carry the severity, CVSS score and ID from the OSV.dev record, and the
+  fixed version of the affected range that contains the component's version (none when the
+  version was matched only by the record's version list, and never a commit hash). In 0.3.7
+  and earlier, they were always of unknown severity and without a fixed version.
+
+### Changed
+- The local database has a new format. **After upgrading, run `shieldbom db update`**; until
+  then `scan --offline` exits with status 2 and asks for it. `db update` converts an old
+  database automatically by downloading its data again. `db import` still accepts an export
+  from an older version, but an offline scan then asks for `db update` as well.
+- `scan --offline` lists the components that are not in the local snapshot (no PURL, or a
+  package `db update` does not download) on stderr and in the JSON output (`not_in_snapshot`).
+  Such components were not checked. The exit code is not affected.
+- `db info` shows the number of packages the snapshot covers instead of "Unique packages".
+- If the local database file is not a readable SQLite file, `scan --offline` exits with status
+  2 and `db update` stops, both saying to remove or replace the file. `db update` does not
+  overwrite such a file.
+- If reading the local database fails during an offline scan, the scan exits with status 2
+  instead of 1.
+- The "unconfirmed" note in all report formats no longer says the finding comes from NVD's
+  data: unconfirmed findings can now also come from the offline database.
+
 ## [0.3.7] - 2026-12-17
 
 ### Security

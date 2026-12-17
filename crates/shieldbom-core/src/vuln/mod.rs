@@ -1,6 +1,6 @@
 mod kev;
 mod nvd;
-mod osv;
+pub(crate) mod osv;
 
 use std::collections::HashMap;
 
@@ -258,8 +258,9 @@ fn kev_gap(has_findings: bool) -> Option<ScanGap> {
     })
 }
 
-/// Match vulnerabilities using only the local database (offline mode)
-pub async fn match_offline(components: &[Component]) -> Result<Vec<VulnMatch>> {
+/// Match vulnerabilities using only the local database (offline mode).
+/// Also returns the components the local snapshot has no data for.
+pub async fn match_offline(components: &[Component]) -> Result<crate::db::OfflineLookup> {
     crate::db::lookup_offline(components)
 }
 
@@ -293,7 +294,7 @@ fn deduplicate_vulns(vulns: Vec<VulnMatch>) -> Vec<VulnMatch> {
 }
 
 /// Merge a new VulnMatch into an existing one, picking the best fields from each.
-fn merge_vuln_match(existing: &mut VulnMatch, incoming: &VulnMatch) {
+pub(crate) fn merge_vuln_match(existing: &mut VulnMatch, incoming: &VulnMatch) {
     // Prefer NVD for CVSS scores (authoritative source); fall back to any available score
     if incoming.cvss_score.is_some()
         && (incoming.source == VulnSource::Nvd || existing.cvss_score.is_none())
