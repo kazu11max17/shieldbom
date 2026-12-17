@@ -1,4 +1,4 @@
-mod matching;
+pub(crate) mod matching;
 
 use std::collections::HashMap;
 use std::fs;
@@ -452,22 +452,8 @@ fn store_records(
     })
 }
 
-/// The `affected` entries of `vuln` that are about the package `key`.
-fn entries_for<'a>(
-    vuln: &'a OsvVuln,
-    key: &'a str,
-) -> impl Iterator<Item = &'a osv::OsvAffected> + 'a {
-    vuln.affected.iter().filter(move |a| {
-        a.package
-            .as_ref()
-            .and_then(|p| p.purl.as_deref())
-            .and_then(osv::package_key)
-            .is_some_and(|k| k == key)
-    })
-}
-
 fn names_package(vuln: &OsvVuln, key: &str) -> bool {
-    entries_for(vuln, key).next().is_some()
+    osv::entries_for(vuln, key).next().is_some()
 }
 
 /// Write the metadata at the end of an update. `last_updated` is set to `now`
@@ -916,7 +902,7 @@ fn component_matches(
     let mut found: Vec<VulnMatch> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for vuln in records {
-        let entries: Vec<&osv::OsvAffected> = entries_for(vuln, key).collect();
+        let entries: Vec<&osv::OsvAffected> = osv::entries_for(vuln, key).collect();
         let outcome = matching::combine(entries.iter().map(|a| matching::decide(a, version)));
         if outcome.decision == Decision::NotAffected {
             continue;

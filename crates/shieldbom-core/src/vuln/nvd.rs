@@ -124,7 +124,9 @@ struct NvdCpeMatch {
 ///
 /// Every lookup that fails (network error, rate limit, auth, bad response) or
 /// cannot be attempted is returned as a [`ScanGap`] instead of being dropped.
-pub async fn query_batch(components: &[&Component]) -> Result<(Vec<VulnMatch>, Vec<ScanGap>)> {
+pub async fn query_batch<'a>(
+    components: &[&'a Component],
+) -> Result<(Vec<(&'a Component, VulnMatch)>, Vec<ScanGap>)> {
     // A key that cannot be sent as a header is treated as no key, loudly:
     // sending nothing at the with-key rate would only produce HTTP 429s.
     let mut headers = reqwest::header::HeaderMap::new();
@@ -191,7 +193,7 @@ pub async fn query_batch(components: &[&Component]) -> Result<(Vec<VulnMatch>, V
             None => ("keywordSearch", component.name.as_str()),
         };
         let (vulns, failure) = fetch_and_convert(&client, param, component, delay).await;
-        results.extend(vulns);
+        results.extend(vulns.into_iter().map(|v| (*component, v)));
         streak.record(failure.as_ref().map(|e| {
             e.downcast_ref::<reqwest::Error>()
                 .is_some_and(super::is_unreachable)

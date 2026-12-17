@@ -350,7 +350,10 @@ impl AnalysisStats {
         license_issues: &[LicenseIssue],
     ) -> Self {
         use std::collections::HashSet;
-        let components_with_vulns: HashSet<_> = vulns.iter().map(|v| &v.component_name).collect();
+        let components_with_vulns: HashSet<_> = vulns
+            .iter()
+            .map(|v| (&v.component_name, &v.component_version))
+            .collect();
         Self {
             total_components: components.len(),
             components_with_vulns: components_with_vulns.len(),

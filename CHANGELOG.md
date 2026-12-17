@@ -8,6 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Online scans no longer drop findings when an SBOM lists the same package name more than
+  once. Findings were merged by component name and CVE only, so a second version of a package
+  (for example `lodash` 4.17.15 and 4.17.21), or a package of the same name from another
+  ecosystem (`pkg:npm/foo` and `pkg:pypi/foo`), lost its findings to the first one. Findings
+  are now merged only within one component (same name, version and PURL), so OSV.dev and NVD
+  results for the same component are still combined. `stats.components_with_vulns` now counts
+  different versions of the same name separately (components that differ only in PURL are
+  still counted once).
+- The fixed version of an online OSV.dev finding is now taken only from the record's entries
+  for the component's own package, and from the affected range that contains the component's
+  version. Earlier versions took the first fix listed anywhere in the record, which could be
+  another package's fix (Go `stdlib` instead of `golang.org/x/net`), another release branch
+  (Django 2.2.21 for Django 3.2.0), another distribution release (a Debian 13 fix for a
+  Debian 12 package) or a git commit hash. For distribution packages, whose versions ShieldBOM
+  does not order, the fix is taken when the record has a single affected range for the
+  release named by the PURL's `distro` qualifier (`debian-12`, `bookworm` or `12`); without a
+  `distro` qualifier no fixed version is shown. When the fix cannot be determined, no fixed
+  version is shown.
 - `scan --offline` no longer matches components across ecosystems or by name prefix. In 0.3.7
   and earlier, a component was matched to every record whose package had the same name, so
   `pkg:generic/openssl` received the advisories for the Rust `openssl` crate, and

@@ -106,6 +106,16 @@ pub(crate) fn decide(affected: &OsvAffected, version: &str) -> Outcome {
     }
 }
 
+/// True when the versions of this entry's ecosystem are ordered here.
+pub(crate) fn orders_ecosystem_of(affected: &OsvAffected) -> bool {
+    affected
+        .package
+        .as_ref()
+        .and_then(|p| p.ecosystem.as_deref())
+        .and_then(Scheme::for_ecosystem)
+        .is_some()
+}
+
 fn is_git(range: &OsvRange) -> bool {
     range.range_type.as_deref() == Some("GIT")
 }

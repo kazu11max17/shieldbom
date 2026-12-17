@@ -199,13 +199,13 @@ pub async fn match_vulnerabilities(
 ) -> Result<MatchOutcome> {
     let (osv_targets, nvd_targets) = route(components, use_nvd);
 
-    let mut all_vulns: Vec<VulnMatch> = Vec::new();
+    let mut all_vulns: Vec<(ComponentId, VulnMatch)> = Vec::new();
     let mut gaps: Vec<ScanGap> = Vec::new();
 
     if !osv_targets.is_empty() {
         tracing::info!("Querying OSV.dev for {} components...", osv_targets.len());
         let (vulns, osv_gaps) = osv::query_batch(&osv_targets).await?;
-        all_vulns.extend(vulns);
+        all_vulns.extend(vulns.into_iter().map(|(c, v)| (component_id(c), v)));
         gaps.extend(osv_gaps);
     }
 
@@ -215,7 +215,7 @@ pub async fn match_vulnerabilities(
             nvd_targets.len()
         );
         let (vulns, nvd_gaps) = nvd::query_batch(&nvd_targets).await?;
-        all_vulns.extend(vulns);
+        all_vulns.extend(vulns.into_iter().map(|(c, v)| (component_id(c), v)));
         gaps.extend(nvd_gaps);
     }
 
@@ -264,6 +264,16 @@ pub async fn match_offline(components: &[Component]) -> Result<crate::db::Offlin
     crate::db::lookup_offline(components)
 }
 
+/// Identity of a component for merging findings: name, version and PURL.
+/// Two SBOM entries with the same name but another version or another
+/// package type (`pkg:npm/foo` and `pkg:pypi/foo`) are different components;
+/// identical entries listed twice are one.
+type ComponentId = (String, String, Option<String>);
+
+fn component_id(c: &Component) -> ComponentId {
+    (c.name.clone(), c.version.clone(), c.purl.clone())
+}
+
 /// Deduplicate vulnerability matches across sources.
 ///
 /// When the same CVE is reported by both OSV and NVD for the same component:
@@ -271,12 +281,13 @@ pub async fn match_offline(components: &[Component]) -> Result<crate::db::Offlin
 /// - Prefer OSV for: fixed_version (more accurate, package-level)
 /// - Prefer NVD for: cvss_score, severity (authoritative CVSS source)
 /// - Merge description from whichever has more detail
-fn deduplicate_vulns(vulns: Vec<VulnMatch>) -> Vec<VulnMatch> {
-    // Key: (component_name, cve_id)
-    let mut merged: HashMap<(String, String), VulnMatch> = HashMap::new();
+///
+/// Findings are merged only within one component (see [`ComponentId`]).
+fn deduplicate_vulns(vulns: Vec<(ComponentId, VulnMatch)>) -> Vec<VulnMatch> {
+    let mut merged: HashMap<(ComponentId, String), VulnMatch> = HashMap::new();
 
-    for vuln in vulns {
-        let key = (vuln.component_name.clone(), vuln.cve_id.clone());
+    for (id, vuln) in vulns {
+        let key = (id, vuln.cve_id.clone());
 
         match merged.get_mut(&key) {
             Some(existing) => {
@@ -288,9 +299,9 @@ fn deduplicate_vulns(vulns: Vec<VulnMatch>) -> Vec<VulnMatch> {
         }
     }
 
-    let mut result: Vec<VulnMatch> = merged.into_values().collect();
-    result.sort_by(|a, b| (&a.component_name, &a.cve_id).cmp(&(&b.component_name, &b.cve_id)));
-    result
+    let mut entries: Vec<((ComponentId, String), VulnMatch)> = merged.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.into_iter().map(|(_, v)| v).collect()
 }
 
 /// Merge a new VulnMatch into an existing one, picking the best fields from each.
@@ -339,6 +350,61 @@ pub(crate) fn merge_vuln_match(existing: &mut VulnMatch, incoming: &VulnMatch) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deduplicates findings tagged with their own name and version (no PURL).
+    fn dedup(vulns: Vec<VulnMatch>) -> Vec<VulnMatch> {
+        deduplicate_vulns(
+            vulns
+                .into_iter()
+                .map(|v| {
+                    (
+                        (v.component_name.clone(), v.component_version.clone(), None),
+                        v,
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn test_dedup_keeps_versions_and_ecosystems_apart() {
+        let comp = |name: &str, version: &str, purl: &str| Component {
+            name: name.to_string(),
+            version: version.to_string(),
+            supplier: None,
+            cpe: None,
+            purl: Some(purl.to_string()),
+            licenses: vec![],
+            hashes: vec![],
+            source_format: crate::models::SourceFormat::CycloneDx15Json,
+        };
+        let old = comp("lodash", "4.17.15", "pkg:npm/lodash@4.17.15");
+        let new = comp("lodash", "4.17.21", "pkg:npm/lodash@4.17.21");
+        let npm = comp("foo", "1.0.0", "pkg:npm/foo@1.0.0");
+        let pypi = comp("foo", "1.0.0", "pkg:pypi/foo@1.0.0");
+        let finding = |c: &Component, cve: &str, source: VulnSource| {
+            let mut v = make_vuln(&c.name, cve, source, Some(7.5), None, "x");
+            v.component_version = c.version.clone();
+            (component_id(c), v)
+        };
+        let result = deduplicate_vulns(vec![
+            finding(&old, "CVE-2025-13465", VulnSource::Osv),
+            finding(&new, "CVE-2025-13465", VulnSource::Osv),
+            finding(&npm, "CVE-2024-1", VulnSource::Osv),
+            finding(&pypi, "CVE-2024-1", VulnSource::Osv),
+            // The same component from both sources still merges.
+            finding(&npm, "CVE-2024-1", VulnSource::Nvd),
+            // An identical entry listed twice in the SBOM is one component.
+            finding(&old.clone(), "CVE-2025-13465", VulnSource::Osv),
+        ]);
+        assert_eq!(result.len(), 4);
+        let versions: Vec<&str> = result
+            .iter()
+            .filter(|v| v.component_name == "lodash")
+            .map(|v| v.component_version.as_str())
+            .collect();
+        assert_eq!(versions, vec!["4.17.15", "4.17.21"]);
+    }
     use crate::models::{AffectedVersions, Severity};
 
     fn make_vuln(
@@ -568,7 +634,7 @@ mod tests {
                 "NVD desc",
             ),
         ];
-        let result = deduplicate_vulns(vulns);
+        let result = dedup(vulns);
         assert_eq!(result.len(), 2);
     }
 
@@ -595,7 +661,7 @@ mod tests {
             ),
         ];
 
-        let result = deduplicate_vulns(vulns);
+        let result = dedup(vulns);
         assert_eq!(result.len(), 1);
 
         let merged = &result[0];
@@ -629,7 +695,7 @@ mod tests {
             ),
         ];
 
-        let result = deduplicate_vulns(vulns);
+        let result = dedup(vulns);
         assert_eq!(result.len(), 1);
         // NVD CVSS should win
         assert_eq!(result[0].cvss_score, Some(7.5));
@@ -658,7 +724,7 @@ mod tests {
                 "B",
             ),
         ];
-        let result = deduplicate_vulns(vulns);
+        let result = dedup(vulns);
         assert_eq!(result.len(), 2);
     }
 
@@ -682,7 +748,7 @@ mod tests {
                 "OSV",
             ),
         ];
-        let result = deduplicate_vulns(vulns);
+        let result = dedup(vulns);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].fixed_version, Some("3.1.0".to_string()));
         assert_eq!(result[0].cvss_score, Some(8.0));
@@ -693,12 +759,12 @@ mod tests {
         let mut nvd = make_vuln("lwip", "CVE-2026-0001", VulnSource::Nvd, None, None, "");
         nvd.unconfirmed = true;
         let osv = make_vuln("lwip", "CVE-2026-0001", VulnSource::Osv, None, None, "");
-        let result = deduplicate_vulns(vec![nvd.clone(), osv]);
+        let result = dedup(vec![nvd.clone(), osv]);
         assert_eq!(result.len(), 1);
         assert!(!result[0].unconfirmed);
 
         let nvd2 = nvd.clone();
-        let result = deduplicate_vulns(vec![nvd, nvd2]);
+        let result = dedup(vec![nvd, nvd2]);
         assert!(result[0].unconfirmed);
     }
 }

@@ -240,12 +240,17 @@ pub(crate) fn purl_version(purl: &str) -> Option<String> {
 /// The decoded value of the `upstream` qualifier (the Debian source package,
 /// optionally `name@version`), if present and non-empty.
 pub(crate) fn upstream_qualifier(purl: &str) -> Option<String> {
+    qualifier_value(purl, "upstream")
+}
+
+/// The decoded value of a PURL qualifier, if present and non-empty.
+fn qualifier_value(purl: &str, key: &str) -> Option<String> {
     let main = purl.split('#').next().unwrap_or(purl);
     let (_, qualifiers) = main.split_once('?')?;
     qualifiers
         .split('&')
         .filter_map(|q| q.split_once('='))
-        .find(|(k, _)| k.eq_ignore_ascii_case("upstream"))
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
         .map(|(_, v)| percent_decode(v))
         .filter(|v| !v.trim().is_empty())
 }
@@ -377,7 +382,7 @@ async fn query_component(
         };
 
         for vuln in &page.vulns {
-            results.push(convert_osv_vuln(vuln, component));
+            results.push(convert_for_component(vuln, component));
         }
         match page.next_page_token {
             Some(token) if !token.is_empty() => query.page_token = Some(token),
@@ -393,7 +398,9 @@ async fn query_component(
 ///
 /// Every lookup that does not yield a complete, parsed answer is returned as a
 /// [`ScanGap`]; an empty vulnerability list alone never means "clean".
-pub async fn query_batch(components: &[&Component]) -> Result<(Vec<VulnMatch>, Vec<ScanGap>)> {
+pub async fn query_batch<'a>(
+    components: &[&'a Component],
+) -> Result<(Vec<(&'a Component, VulnMatch)>, Vec<ScanGap>)> {
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
@@ -427,7 +434,7 @@ pub async fn query_batch(components: &[&Component]) -> Result<(Vec<VulnMatch>, V
         }
 
         let (vulns, failure) = query_component(&client, query, component).await;
-        results.extend(vulns);
+        results.extend(vulns.into_iter().map(|v| (*component, v)));
         streak.record(failure.as_ref().map(|f| f.unreachable));
         if let Some(f) = failure {
             gaps.push(ScanGap::new(component, "OSV", f.reason));
@@ -443,6 +450,113 @@ pub async fn query_batch(components: &[&Component]) -> Result<(Vec<VulnMatch>, V
 pub(crate) fn convert_osv_vuln(vuln: &OsvVuln, component: &Component) -> VulnMatch {
     let entries: Vec<&OsvAffected> = vuln.affected.iter().collect();
     convert_osv_entries(vuln, &entries, component)
+}
+
+/// The record's `affected` entries for the package `key` (see [`package_key`]).
+pub(crate) fn entries_for<'a>(
+    vuln: &'a OsvVuln,
+    key: &'a str,
+) -> impl Iterator<Item = &'a OsvAffected> + 'a {
+    vuln.affected.iter().filter(move |a| {
+        a.package
+            .as_ref()
+            .and_then(|p| p.purl.as_deref())
+            .and_then(package_key)
+            .is_some_and(|k| k == key)
+    })
+}
+
+/// Converts a record OSV.dev returned for `component`. OSV.dev decided that
+/// the record applies; the fixed version is the fix of the range that
+/// contains the component's version, taken only from the entries for the
+/// component's own package (the same rule as the offline lookup). It is
+/// `None` when that cannot be determined, and never a commit hash.
+fn convert_for_component(vuln: &OsvVuln, component: &Component) -> VulnMatch {
+    use crate::db::matching;
+    let target = component.purl.as_deref().and_then(|purl| {
+        let purl = to_source_package(&without_qualifier(purl, "distro"));
+        let key = package_key(&purl)?;
+        let version = purl_version(&purl).unwrap_or_else(|| component.version.clone());
+        Some((key, version))
+    });
+    let entries: Vec<&OsvAffected> = match &target {
+        Some((key, _)) => entries_for(vuln, key).collect(),
+        None => Vec::new(),
+    };
+    let Some((_, version)) = target.as_ref().filter(|_| !entries.is_empty()) else {
+        let mut m = convert_osv_vuln(vuln, component);
+        m.fixed_version = None;
+        return m;
+    };
+    let outcome = matching::combine(entries.iter().map(|a| matching::decide(a, version)));
+    let mut m = convert_osv_entries(vuln, &entries, component);
+    m.fixed_version = match outcome.fixed {
+        Some(fixed) if outcome.decision == matching::Decision::Affected => Some(fixed),
+        // Versions this crate cannot order (distributions): fall back to the
+        // only interval of the component's release, if there is exactly one.
+        _ if !entries.iter().any(|a| matching::orders_ecosystem_of(a)) => {
+            single_interval_fix(&same_release(&entries, component))
+        }
+        _ => None,
+    };
+    m
+}
+
+/// For distributions (Debian, Ubuntu, ...) a record has one entry per
+/// release. Keeps the entries for the component's release, named by its
+/// `distro` qualifier (`debian-12`, `bookworm` or `12`, against an entry's
+/// ecosystem `Debian:12` or its own `distro` qualifier). Without a `distro`
+/// qualifier, or when no entry matches, none is kept.
+fn same_release<'a>(entries: &[&'a OsvAffected], component: &Component) -> Vec<&'a OsvAffected> {
+    let Some(distro) = component
+        .purl
+        .as_deref()
+        .and_then(|p| qualifier_value(p, "distro"))
+        .map(|d| d.to_ascii_lowercase())
+    else {
+        // The release is unknown, so any release's fix could be the wrong one.
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .copied()
+        .filter(|a| {
+            let Some(pkg) = &a.package else { return false };
+            let by_qualifier = pkg
+                .purl
+                .as_deref()
+                .and_then(|p| qualifier_value(p, "distro"))
+                .is_some_and(|d| d.eq_ignore_ascii_case(&distro));
+            let by_ecosystem = pkg.ecosystem.as_deref().is_some_and(|eco| {
+                let eco = eco.to_ascii_lowercase();
+                let release = eco.split_once(':').map(|(_, r)| r);
+                eco.replace(':', "-") == distro || release == Some(distro.as_str())
+            });
+            by_qualifier || by_ecosystem
+        })
+        .collect()
+}
+
+/// The fix of the package's only interval, when the versions cannot be
+/// compared here (Debian, Alpine, ...) but OSV.dev can only have matched that
+/// interval: exactly one range, not GIT (a `versions` list is then the
+/// expansion of that range), with one "fixed" event and no "last_affected".
+/// `None` otherwise.
+fn single_interval_fix(entries: &[&OsvAffected]) -> Option<String> {
+    let ranges: Vec<&OsvRange> = entries.iter().flat_map(|a| a.ranges.iter()).collect();
+    let [range] = ranges.as_slice() else {
+        return None;
+    };
+    if range.range_type.as_deref() != Some("ECOSYSTEM")
+        || range.events.iter().any(|e| e.last_affected.is_some())
+    {
+        return None;
+    }
+    let mut fixes = range.events.iter().filter_map(|e| e.fixed.as_deref());
+    match (fixes.next(), fixes.next()) {
+        (Some(f), None) => Some(f.trim().to_string()),
+        _ => None,
+    }
 }
 
 /// Like [`convert_osv_vuln`], but takes the fixed and affected versions only
@@ -716,6 +830,184 @@ mod tests {
     use super::*;
 
     // -- CVSS vector string parsing tests --
+
+    fn comp(name: &str, version: &str, purl: Option<&str>) -> Component {
+        Component {
+            name: name.to_string(),
+            version: version.to_string(),
+            supplier: None,
+            cpe: None,
+            purl: purl.map(String::from),
+            licenses: vec![],
+            hashes: vec![],
+            source_format: crate::models::SourceFormat::CycloneDx15Json,
+        }
+    }
+
+    fn vuln(json: serde_json::Value) -> OsvVuln {
+        serde_json::from_value(json).unwrap()
+    }
+
+    // PYSEC-2022-304 (CVE-2022-41323): a GIT range first, then ECOSYSTEM
+    // intervals for several release branches.
+    fn django_record() -> OsvVuln {
+        vuln(serde_json::json!({
+            "id": "PYSEC-2022-304",
+            "aliases": ["CVE-2022-41323"],
+            "affected": [{
+                "package": {"ecosystem": "PyPI", "name": "django", "purl": "pkg:pypi/django"},
+                "ranges": [
+                    {"type": "GIT", "events": [{"introduced": "0"}, {"fixed": "5b6b257fa7ec37ff27965358800c67e2dd11c924"}]},
+                    {"type": "ECOSYSTEM", "events": [
+                        {"introduced": "3.2"}, {"fixed": "3.2.16"},
+                        {"introduced": "4.0"}, {"fixed": "4.0.8"},
+                        {"introduced": "4.1"}, {"fixed": "4.1.2"}]}
+                ],
+                "versions": ["3.2", "3.2.1", "1.3"]
+            }]
+        }))
+    }
+
+    #[test]
+    fn test_online_fixed_version_is_the_components_branch() {
+        let v = django_record();
+        let fixed = |c: &Component| convert_for_component(&v, c).fixed_version;
+        assert_eq!(
+            fixed(&comp("django", "3.2.0", Some("pkg:pypi/django@3.2.0"))).as_deref(),
+            Some("3.2.16")
+        );
+        assert_eq!(
+            fixed(&comp("Django", "4.0.1", Some("pkg:pypi/Django@4.0.1"))).as_deref(),
+            Some("4.0.8")
+        );
+        // Version only in the SBOM field.
+        assert_eq!(
+            fixed(&comp("django", "4.1", Some("pkg:pypi/django"))).as_deref(),
+            Some("4.1.2")
+        );
+        // Affected only through the versions list (or the GIT range): no
+        // known fix, and never the commit hash.
+        assert_eq!(
+            fixed(&comp("django", "1.3", Some("pkg:pypi/django@1.3"))),
+            None
+        );
+        // No PURL: cannot tell which entry is the component's.
+        assert_eq!(fixed(&comp("django", "3.2.0", None)), None);
+        // Severity and ID are unaffected.
+        let m = convert_for_component(&v, &comp("django", "3.2.0", Some("pkg:pypi/django@3.2.0")));
+        assert_eq!(m.cve_id, "CVE-2022-41323");
+        assert_eq!(m.source, VulnSource::Osv);
+    }
+
+    #[test]
+    fn test_online_fixed_version_ignores_other_packages() {
+        let v = vuln(serde_json::json!({
+            "id": "GO-2025-3503",
+            "aliases": ["CVE-2025-22870"],
+            "affected": [
+                {"package": {"ecosystem": "Go", "purl": "pkg:golang/stdlib"},
+                 "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.23.7"}]}]},
+                {"package": {"ecosystem": "Go", "purl": "pkg:golang/golang.org/x/net"},
+                 "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "0.36.0"}]}]}
+            ]
+        }));
+        let c = comp(
+            "golang.org/x/net",
+            "v0.17.0",
+            Some("pkg:golang/golang.org/x/net@v0.17.0"),
+        );
+        let m = convert_for_component(&v, &c);
+        assert_eq!(m.fixed_version.as_deref(), Some("0.36.0"));
+        assert_eq!(m.affected_versions.display, ">=0, <0.36.0");
+        // A package the record does not name: nothing to go by.
+        let other = comp("x", "1.0.0", Some("pkg:golang/example.com/x@1.0.0"));
+        assert_eq!(convert_for_component(&v, &other).fixed_version, None);
+    }
+
+    #[test]
+    fn test_online_fixed_version_for_debian_source_package() {
+        let v = vuln(serde_json::json!({
+            "id": "DSA-1",
+            "affected": [{
+                "package": {"ecosystem": "Debian:12", "purl": "pkg:deb/debian/openssl?arch=source"},
+                "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "3.0.11-1~deb12u2"}]}]
+            }]
+        }));
+        // Debian versions are not ordered here, but with a single interval
+        // it is the one OSV.dev matched.
+        let c = comp(
+            "libssl3",
+            "3.0.11-1~deb12u1",
+            Some("pkg:deb/debian/libssl3@3.0.11-1~deb12u1?upstream=openssl&distro=debian-12"),
+        );
+        assert_eq!(
+            convert_for_component(&v, &c).fixed_version.as_deref(),
+            Some("3.0.11-1~deb12u2")
+        );
+        // One entry per release: the component's release is picked.
+        let v3 = vuln(serde_json::json!({
+            "id": "DEBIAN-CVE-2026-28389",
+            "affected": [
+                {"package": {"ecosystem": "Debian:13", "purl": "pkg:deb/debian/openssl?arch=source&distro=trixie"},
+                 "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "3.5.5-1~deb13u2"}]}],
+                 "versions": ["3.5.1-1"]},
+                {"package": {"ecosystem": "Debian:12", "purl": "pkg:deb/debian/openssl?arch=source&distro=bookworm"},
+                 "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "3.0.19-1~deb12u2"}]}],
+                 "versions": ["3.0.11-1~deb12u1"]}
+            ]
+        }));
+        for distro in ["debian-12", "bookworm", "12"] {
+            let c = comp(
+                "libssl3",
+                "3.0.11-1~deb12u1",
+                Some(&format!(
+                    "pkg:deb/debian/libssl3@3.0.11-1~deb12u1?upstream=openssl&distro={distro}"
+                )),
+            );
+            assert_eq!(
+                convert_for_component(&v3, &c).fixed_version.as_deref(),
+                Some("3.0.19-1~deb12u2"),
+                "{distro}"
+            );
+        }
+        // No distro, or a release the record has no entry for: unknown.
+        let nodistro = comp(
+            "libssl3",
+            "3.0.11-1",
+            Some("pkg:deb/debian/libssl3@3.0.11-1?upstream=openssl"),
+        );
+        assert_eq!(convert_for_component(&v3, &nodistro).fixed_version, None);
+        // Even when the record has a single range: it may be another release's.
+        let only13 = vuln(serde_json::json!({
+            "id": "DEBIAN-CVE-X",
+            "affected": [{
+                "package": {"ecosystem": "Debian:13", "purl": "pkg:deb/debian/openssl?arch=source&distro=trixie"},
+                "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "3.5.5-1~deb13u2"}]}]
+            }]
+        }));
+        assert_eq!(
+            convert_for_component(&only13, &nodistro).fixed_version,
+            None
+        );
+        let other = comp(
+            "libssl3",
+            "1.1.1n-0",
+            Some("pkg:deb/debian/libssl3@1.1.1n-0?upstream=openssl&distro=debian-11"),
+        );
+        assert_eq!(convert_for_component(&v3, &other).fixed_version, None);
+
+        // Two intervals: which one applies cannot be told.
+        let v = vuln(serde_json::json!({
+            "id": "DSA-2",
+            "affected": [{
+                "package": {"ecosystem": "Debian:12", "purl": "pkg:deb/debian/openssl"},
+                "ranges": [{"type": "ECOSYSTEM", "events": [
+                    {"introduced": "0"}, {"fixed": "1.1.1n-0+deb10u4"},
+                    {"introduced": "3.0.0-1"}, {"fixed": "3.0.11-1~deb12u2"}]}]
+            }]
+        }));
+        assert_eq!(convert_for_component(&v, &c).fixed_version, None);
+    }
 
     #[test]
     fn test_package_key() {
