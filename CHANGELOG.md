@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-17
+
 ### Fixed
 - Online scans no longer drop findings when an SBOM lists the same package name more than
   once. Findings were merged by component name and CVE only, so a second version of a package
