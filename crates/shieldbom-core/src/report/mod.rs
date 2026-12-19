@@ -8,7 +8,7 @@ pub use badge::write_badge;
 use anyhow::Result;
 use colored::Colorize;
 
-use crate::models::{AnalysisReport, ScanGap, Severity};
+use crate::models::{AnalysisReport, AnalysisStats, ScanGap, Severity};
 
 /// Disclaimer text included in all output formats.
 pub const DISCLAIMER: &str = "DISCLAIMER: This report is provided \"AS IS\" without warranty of any kind. Vulnerability results are based on publicly available data sources (e.g., OSV.dev, NVD) which may be incomplete or delayed. The absence of reported vulnerabilities does not guarantee that the software is free of security issues. This tool assists with security analysis but does not constitute a complete security assessment, legal advice, or certification of regulatory compliance (including EU CRA conformity). Users are solely responsible for their own compliance determinations. Always perform additional security assessments as appropriate.";
@@ -244,13 +244,7 @@ fn render_table(report: &AnalysisReport) -> Result<()> {
     println!();
 
     // Summary bar
-    println!(
-        "  {} Critical  {} High  {} Medium  {} Low",
-        format_severity_count(report.stats.critical, Severity::Critical),
-        format_severity_count(report.stats.high, Severity::High),
-        format_severity_count(report.stats.medium, Severity::Medium),
-        format_severity_count(report.stats.low, Severity::Low),
-    );
+    println!("{}", severity_summary(&report.stats));
     if report.stats.unconfirmed > 0 {
         println!(
             "  {}",
@@ -347,6 +341,19 @@ fn render_table(report: &AnalysisReport) -> Result<()> {
     Ok(())
 }
 
+/// The severity counts under the header. Includes Unknown so that the counts
+/// add up to the "Found N vulnerabilities" total.
+fn severity_summary(stats: &AnalysisStats) -> String {
+    format!(
+        "  {} Critical  {} High  {} Medium  {} Low  {} Unknown",
+        format_severity_count(stats.critical, Severity::Critical),
+        format_severity_count(stats.high, Severity::High),
+        format_severity_count(stats.medium, Severity::Medium),
+        format_severity_count(stats.low, Severity::Low),
+        format_severity_count(stats.unknown, Severity::Unknown),
+    )
+}
+
 fn format_severity_count(count: usize, severity: Severity) -> String {
     let s = format!("{count}");
     match severity {
@@ -367,6 +374,45 @@ fn render_json(report: &AnalysisReport) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Issue #4: the counts must add up to the total, unscored findings included.
+    #[test]
+    fn test_severity_summary_adds_up_to_total() {
+        use crate::models::{AffectedVersions, SourceFormat, VulnMatch, VulnSource};
+        let finding = |cve: &str, severity: Severity| VulnMatch {
+            component_name: "zlib".to_string(),
+            component_version: "1.2.11".to_string(),
+            cve_id: cve.to_string(),
+            severity,
+            cvss_score: None,
+            source: VulnSource::Nvd,
+            affected_versions: AffectedVersions::default(),
+            fixed_version: None,
+            description: String::new(),
+            in_kev: false,
+            kev_due_date: None,
+            unconfirmed: false,
+        };
+        let report = AnalysisReport::new(
+            std::path::PathBuf::from("x.json"),
+            SourceFormat::Unknown,
+            vec![],
+            vec![
+                finding("CVE-1", Severity::Critical),
+                finding("CVE-2", Severity::High),
+                finding("CVE-3", Severity::Unknown),
+                finding("CVE-4", Severity::Unknown),
+            ],
+            vec![],
+        );
+        let line = strip_ansi(&severity_summary(&report.stats));
+        assert_eq!(line, "  1 Critical  1 High  0 Medium  0 Low  2 Unknown");
+        let sum: usize = line
+            .split_whitespace()
+            .filter_map(|w| w.parse::<usize>().ok())
+            .sum();
+        assert_eq!(sum, report.stats.total_vulns);
+    }
 
     #[test]
     fn test_strip_ansi_removes_escape_sequences() {

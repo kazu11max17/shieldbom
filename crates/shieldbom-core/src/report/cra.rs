@@ -299,12 +299,13 @@ fn build_checklist(report: &AnalysisReport, product: &ProductMetadata) -> Vec<Ch
                 )
             } else if has_any_vuln {
                 format!(
-                    "{} known vulnerabilit(y/ies) remain ({} critical, {} high, {} medium, {} low). {}{}{}",
+                    "{} known vulnerabilit(y/ies) remain ({} critical, {} high, {} medium, {} low, {} unknown). {}{}{}",
                     report.stats.total_vulns,
                     report.stats.critical,
                     report.stats.high,
                     report.stats.medium,
                     report.stats.low,
+                    report.stats.unknown,
                     if unconfirmed_kev.is_empty() {
                         "None are listed in the CISA KEV catalogue, but exploitability must be assessed by the manufacturer."
                     } else {
@@ -1416,5 +1417,33 @@ mod tests {
         let checklist = build_checklist(&kev_report(), &ProductMetadata::default());
         assert!(!checklist[0].evidence.contains("unconfirmed"));
         assert!(!checklist.last().unwrap().evidence.contains("unconfirmed"));
+    }
+
+    // Issue #4: an Unknown card, so the cards add up to the total.
+    #[test]
+    fn test_summary_cards_include_unknown() {
+        let mut report = sample_report();
+        let base = report.vulnerabilities[0].clone();
+        for (cve, sev) in [
+            ("CVE-2099-0001", Severity::Unknown),
+            ("CVE-2099-0002", Severity::Critical),
+        ] {
+            let mut v = base.clone();
+            v.cve_id = cve.to_string();
+            v.severity = sev;
+            report.vulnerabilities.push(v);
+        }
+        let report = AnalysisReport::new(
+            report.sbom_file.clone(),
+            report.format_detected,
+            report.components.clone(),
+            report.vulnerabilities.clone(),
+            report.license_issues.clone(),
+        );
+        let html = render_cra(&report, &ProductMetadata::default()).unwrap();
+        let card = &html[html.find("<div class=\"card unknown\">").unwrap()..];
+        let card = &card[..card.find("Unknown</div>").unwrap()];
+        assert!(card.contains("<div class=\"count\">1</div>"), "{card}");
+        assert!(html.contains("1 critical, 1 high, 0 medium, 0 low, 1 unknown"));
     }
 }

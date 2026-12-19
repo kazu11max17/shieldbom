@@ -422,4 +422,31 @@ mod tests {
         let html = render_html(&sample_report()).unwrap();
         assert!(!html.contains("marked Unconfirmed"));
     }
+
+    // Issue #4: an Unknown card, so the cards add up to the total.
+    #[test]
+    fn test_summary_cards_include_unknown() {
+        let mut report = sample_report();
+        let base = report.vulnerabilities[0].clone();
+        for (cve, sev) in [
+            ("CVE-2099-0001", Severity::Unknown),
+            ("CVE-2099-0002", Severity::Critical),
+        ] {
+            let mut v = base.clone();
+            v.cve_id = cve.to_string();
+            v.severity = sev;
+            report.vulnerabilities.push(v);
+        }
+        let report = AnalysisReport::new(
+            report.sbom_file.clone(),
+            report.format_detected,
+            report.components.clone(),
+            report.vulnerabilities.clone(),
+            report.license_issues.clone(),
+        );
+        let html = render_html(&report).unwrap();
+        let card = &html[html.find("<div class=\"card unknown\">").unwrap()..];
+        let card = &card[..card.find("Unknown</div>").unwrap()];
+        assert!(card.contains("<div class=\"count\">1</div>"), "{card}");
+    }
 }

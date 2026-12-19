@@ -96,6 +96,7 @@ mod tests {
                 high,
                 medium,
                 low,
+                unknown: 0,
                 unconfirmed: 0,
                 license_issues: 0,
             },

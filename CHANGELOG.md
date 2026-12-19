@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The severity counts now include findings with no severity score or a CVSS score of 0.0
+  (NONE), so they add up to the total number of findings (#4). The table summary line, the HTML and CRA report cards and the
+  CRA evidence text show these as Unknown, and the JSON `stats` has a new `unknown` field.
+
 ## [0.3.8] - 2026-12-17
 
 ### Fixed

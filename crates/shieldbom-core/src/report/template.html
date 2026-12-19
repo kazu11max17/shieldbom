@@ -58,6 +58,8 @@
   .card.medium { border-top: 3px solid var(--color-medium); }
   .card.low .count { color: var(--color-low); }
   .card.low { border-top: 3px solid var(--color-low); }
+  .card.unknown { border-top: 3px solid #9e9e9e; }
+  .card.unknown .count { color: #616161; }
   .card.total { border-top: 3px solid #424242; }
   .card.total .count { color: #424242; }
   .card.license { border-top: 3px solid #7b1fa2; }
@@ -177,6 +179,10 @@
     <div class="card low">
       <div class="count">{{ stats.low }}</div>
       <div class="label">Low</div>
+    </div>
+    <div class="card unknown">
+      <div class="count">{{ stats.unknown }}</div>
+      <div class="label">Unknown</div>
     </div>
     <div class="card license">
       <div class="count">{{ stats.license_issues }}</div>

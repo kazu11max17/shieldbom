@@ -336,6 +336,10 @@ pub struct AnalysisStats {
     pub high: usize,
     pub medium: usize,
     pub low: usize,
+    /// Findings with no severity score (UNKNOWN) or a score of 0 (NONE), so
+    /// that `critical + high + medium + low + unknown == total_vulns`.
+    #[serde(default)]
+    pub unknown: usize,
     /// Findings among `total_vulns` whose applicability could not be confirmed
     /// (see [`VulnMatch::unconfirmed`]).
     #[serde(default)]
@@ -371,6 +375,10 @@ impl AnalysisStats {
                 .filter(|v| v.severity == Severity::Medium)
                 .count(),
             low: vulns.iter().filter(|v| v.severity == Severity::Low).count(),
+            unknown: vulns
+                .iter()
+                .filter(|v| matches!(v.severity, Severity::Unknown | Severity::None))
+                .count(),
             unconfirmed: vulns.iter().filter(|v| v.unconfirmed).count(),
             license_issues: license_issues.len(),
         }
@@ -516,6 +524,53 @@ mod tests {
         assert_eq!(report.stats.unconfirmed, 1);
         // Still a finding for the exit code (fail-closed).
         assert_eq!(report.exit_code(&Severity::Low), 1);
+    }
+
+    // Issue #4: unscored (UNKNOWN) and zero-score (NONE) findings are counted,
+    // so the severity counts add up to the total.
+    #[test]
+    fn test_stats_severity_counts_add_up_to_total() {
+        let severities = [
+            Severity::Critical,
+            Severity::High,
+            Severity::Medium,
+            Severity::Low,
+            Severity::Unknown,
+            Severity::Unknown,
+            Severity::None,
+        ];
+        let vulns: Vec<VulnMatch> = severities
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let mut f = finding(*s);
+                f.cve_id = format!("CVE-2024-{i:04}");
+                f
+            })
+            .collect();
+        let report = AnalysisReport::new(
+            PathBuf::from("x.json"),
+            SourceFormat::Unknown,
+            vec![],
+            vulns,
+            vec![],
+        );
+        let s = &report.stats;
+        assert_eq!(s.unknown, 3);
+        assert_eq!(
+            s.critical + s.high + s.medium + s.low + s.unknown,
+            s.total_vulns
+        );
+        assert_eq!(s.total_vulns, 7);
+    }
+
+    // JSON written before the `unknown` count was added.
+    #[test]
+    fn test_old_json_without_unknown_count_still_parses() {
+        let mut json = serde_json::to_value(report_with_finding()).unwrap();
+        json["stats"].as_object_mut().unwrap().remove("unknown");
+        let report: AnalysisReport = serde_json::from_value(json).unwrap();
+        assert_eq!(report.stats.unknown, 0);
     }
 
     // JSON written by 0.3.1 and earlier has neither field.
