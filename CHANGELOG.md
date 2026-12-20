@@ -7,9 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.9] - 2026-12-21
+
 ### Changed
 - `scan --db <FILE>` now requires `--offline`. It was accepted on online scans, which do not
   read a local database, and had no effect there.
+- README: a "Vulnerability data" section with the sources, the NVD notice and the OSV.dev
+  license note, and clearer wording on what a clean result and a CRA `PASS` mean.
 - NVD lookups for components without a CPE now also search by CPE (`virtualMatchString`
   `cpe:2.3:a:<name>:<name>`, the name escaped as CPE 2.3 requires) in addition to the keyword
   search, and combine the results by CVE ID (#4). The keyword search only finds CVEs whose
@@ -24,9 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `scan --offline --db <FILE>` now uses that database file. The option was ignored and
   `~/.shieldbom/vuln.db` was always read. The file goes through the same checks as the default
-  database (not found, unreadable, older format, no complete update, age), each of which
-  stops the scan with exit code 2 and names the file; there is no fallback to the default
-  database. Scans without `--db` are unchanged.
+  database (not found, unreadable, older format, no complete update, age) and names the file
+  in its errors; a file that fails them stops the scan with exit code 2 (no complete update
+  and age over 30 days: unless `--allow-stale`), with no fallback to the default database.
+  Scans without `--db` are unchanged.
 - SARIF output of an offline scan that could not check some components (not in the local
   database snapshot) no longer reports a complete scan. It now has `scanComplete: false` and
   `invocations[].executionSuccessful: false`, as for failed online lookups, an error
