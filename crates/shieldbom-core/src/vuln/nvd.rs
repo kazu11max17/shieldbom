@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::env;
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use crate::models::{
     AffectedVersions, Component, ScanGap, Severity, VersionRangeInfo, VulnMatch, VulnSource,
 };
 use crate::version::{
-    fuzzy_vendor_match, parse_cpe_parts, SemVer, VersionRange, NVD_NAME_SUFFIXES,
+    fuzzy_vendor_match, is_date_like, parse_cpe_parts, SemVer, VersionRange, NVD_NAME_SUFFIXES,
 };
 
 const NVD_API_URL: &str = "https://services.nvd.nist.gov/rest/json/cves/2.0";
@@ -180,30 +181,132 @@ pub async fn query_batch<'a>(
             continue;
         }
 
-        // Rate-limit: wait between requests (skip delay before the first)
-        if requests_sent > 0 {
-            tokio::time::sleep(delay).await;
-        }
-        requests_sent += 1;
+        // Every lookup of a component must succeed for it to count as
+        // checked: a failed one is a gap even if the other found CVEs.
+        let mut outcomes: Vec<LookupOutcome> = Vec::new();
+        for lookup in lookups_for(component) {
+            let Lookup::Query { label, param } = lookup;
+            if streak.exhausted() {
+                let reason = "not queried: NVD unreachable or not responding";
+                outcomes.push((label, Vec::new(), Some(reason.to_string())));
+                continue;
+            }
 
-        // Passed as a query parameter so reqwest percent-encodes it; SBOM
-        // strings such as "libstdc++" or "a&b" must not reshape the request.
-        let param = match &component.cpe {
-            Some(cpe) => ("cpeName", cpe.as_str()),
-            None => ("keywordSearch", component.name.as_str()),
-        };
-        let (vulns, failure) = fetch_and_convert(&client, param, component, delay).await;
+            // Rate-limit: wait between requests (skip delay before the first)
+            if requests_sent > 0 {
+                tokio::time::sleep(delay).await;
+            }
+            requests_sent += 1;
+
+            // Passed as a query parameter so reqwest percent-encodes it; SBOM
+            // strings such as "libstdc++" or "a&b" must not reshape the request.
+            let (vulns, failure) =
+                fetch_and_convert(&client, (param.0, param.1.as_str()), component, delay).await;
+            streak.record(failure.as_ref().map(|e| {
+                e.downcast_ref::<reqwest::Error>()
+                    .is_some_and(super::is_unreachable)
+            }));
+            outcomes.push((label, vulns, failure.as_ref().map(describe_error)));
+        }
+        let (vulns, gap) = merge_lookups(outcomes);
         results.extend(vulns.into_iter().map(|v| (*component, v)));
-        streak.record(failure.as_ref().map(|e| {
-            e.downcast_ref::<reqwest::Error>()
-                .is_some_and(super::is_unreachable)
-        }));
-        if let Some(e) = failure {
-            gaps.push(ScanGap::new(component, "NVD", describe_error(&e)));
+        if let Some(reason) = gap {
+            gaps.push(ScanGap::new(component, "NVD", reason));
         }
     }
 
     Ok((results, gaps))
+}
+
+/// One NVD lookup for a component.
+#[derive(Debug, PartialEq, Eq)]
+enum Lookup {
+    /// Query parameter (name, value) and a label for gap messages.
+    Query {
+        label: &'static str,
+        param: (&'static str, String),
+    },
+}
+
+/// The NVD lookups for a component. With a CPE, that CPE. Without one, a
+/// keyword search on the name and a CPE search for `<name>:<name>`: the
+/// keyword search only finds CVEs whose description contains the name, and
+/// missed e.g. CVE-2024-9143 on OpenSSL 1.1.1k. A name a CPE cannot hold
+/// (non-ASCII) gets the keyword search only, as a name whose NVD vendor
+/// differs from it gets no CPE results: the CPE search is a supplement.
+fn lookups_for(component: &Component) -> Vec<Lookup> {
+    if let Some(cpe) = &component.cpe {
+        return vec![Lookup::Query {
+            label: "CPE",
+            param: ("cpeName", cpe.clone()),
+        }];
+    }
+    let keyword = Lookup::Query {
+        label: "keyword search",
+        param: ("keywordSearch", component.name.clone()),
+    };
+    match cpe_name_part(&component.name) {
+        Some(part) => vec![
+            keyword,
+            Lookup::Query {
+                label: "CPE search",
+                param: ("virtualMatchString", format!("cpe:2.3:a:{part}:{part}")),
+            },
+        ],
+        None => vec![keyword],
+    }
+}
+
+/// A component name as a CPE 2.3 vendor or product (formatted string
+/// binding, NISTIR 7695 6.2): lower case, whitespace as `_`, `.` `-` `_` and
+/// alphanumerics as is, other printable ASCII escaped with `\` (so `*`, `?`
+/// and `:` are literal, not wildcards or separators). `None` for an empty
+/// name or one with characters a CPE cannot hold (non-ASCII, control).
+fn cpe_name_part(name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            c if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') => {
+                out.push(c.to_ascii_lowercase())
+            }
+            ' ' | '\t' => out.push('_'),
+            c if c.is_ascii_graphic() => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Result of one lookup: its label, the findings read, and why it failed.
+type LookupOutcome = (&'static str, Vec<VulnMatch>, Option<String>);
+
+/// Joins the lookups of one component: findings deduplicated by CVE ID (both
+/// lookups judge a CVE on the same NVD record), and a gap reason when any
+/// lookup failed. Findings read before a failure are kept, as with paging.
+fn merge_lookups(outcomes: Vec<LookupOutcome>) -> (Vec<VulnMatch>, Option<String>) {
+    let several = outcomes.len() > 1;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut vulns = Vec::new();
+    let mut failures = Vec::new();
+    for (label, found, failure) in outcomes {
+        vulns.extend(found.into_iter().filter(|v| seen.insert(v.cve_id.clone())));
+        if let Some(reason) = failure {
+            failures.push(if several {
+                format!("{label}: {reason}")
+            } else {
+                reason
+            });
+        }
+    }
+    let gap = (!failures.is_empty()).then(|| failures.join("; "));
+    (vulns, gap)
 }
 
 /// Error text for a gap. Request URLs are left out: they add noise and would
@@ -448,11 +551,19 @@ fn affects_component(cve: &NvdCve, component: &Component) -> Applicability {
                     if let Some(cpe_parts) = parse_cpe_parts(&cpe_match.criteria) {
                         if let Some(cpe_ver_str) = &cpe_parts.version {
                             // CPE has a specific version - only match if component version matches
-                            if let Some(cpe_ver) = SemVer::parse(cpe_ver_str) {
+                            let cpe_ver =
+                                SemVer::parse(cpe_ver_str).filter(|_| !is_date_like(cpe_ver_str));
+                            if let Some(cpe_ver) = cpe_ver {
                                 if component_version == cpe_ver {
                                     if confirmed == Applicability::Confirmed {
                                         return confirmed;
                                     }
+                                    not_comparable = true;
+                                } else if is_letter_release_of(
+                                    &component_version,
+                                    &cpe_ver,
+                                    &cpe_match.criteria,
+                                ) {
                                     not_comparable = true;
                                 }
                             } else if cpe_ver_str != "-" {
@@ -482,6 +593,20 @@ fn affects_component(cve: &NvdCve, component: &Component) -> Applicability {
     } else {
         Applicability::NotAffected
     }
+}
+
+/// True when the CPE names the base release only (`openssl:1.1.1:-`, update
+/// "-") and the component is a letter release of it (`1.1.1k`). NVD writes
+/// some ranges this way (CVE-2023-3446: 1.1.1 through 1.1.1u), so it is not
+/// "not affected", but the CPE does not say which letters are in.
+fn is_letter_release_of(component: &SemVer, cpe_ver: &SemVer, criteria: &str) -> bool {
+    let update_na = criteria.split(':').nth(6) == Some("-");
+    update_na
+        && component.letter.is_some()
+        && cpe_ver.letter.is_none()
+        && cpe_ver.pre.is_none()
+        && (component.major, component.minor, component.patch)
+            == (cpe_ver.major, cpe_ver.minor, cpe_ver.patch)
 }
 
 /// How a CPE match criterion relates to a component.
@@ -528,18 +653,23 @@ fn cpe_matches_component(cpe_criteria: &str, component: &Component) -> CpeMatch 
         }
     }
 
-    // Fallback: match CPE product against component name
+    // Fallback: match CPE product against component name. A language
+    // package of the same name (the Ruby `openssl` gem for OpenSSL, CVE-2016-7798)
+    // is another product unless the component is from that ecosystem.
+    let language = is_language_package(cpe_criteria);
     if same_product_name(&cpe_parts.product, &component.name) {
-        return CpeMatch::Exact;
+        return if language && !in_cpe_ecosystem(cpe_criteria, component) {
+            CpeMatch::Loose
+        } else {
+            CpeMatch::Exact
+        };
     }
     if !(fuzzy_vendor_match(&cpe_parts.product, &component.name)
         || fuzzy_vendor_match(&cpe_parts.vendor, &component.name))
     {
         return CpeMatch::None;
     }
-    if is_language_package(cpe_criteria)
-        || extends_with_separator(&cpe_parts.product, &component.name)
-    {
+    if language || extends_with_separator(&cpe_parts.product, &component.name) {
         CpeMatch::Loose
     } else {
         CpeMatch::Exact
@@ -553,6 +683,39 @@ fn is_language_package(cpe_criteria: &str) -> bool {
         .split(':')
         .nth(10)
         .is_some_and(|t| LANGUAGE_TARGETS.contains(&t.to_lowercase().as_str()))
+}
+
+/// PURL types of the ecosystems in [`LANGUAGE_TARGETS`].
+fn purl_type_of_target(target: &str) -> Option<&'static str> {
+    Some(match target {
+        "node.js" | "nodejs" | "npm" => "npm",
+        "python" | "pypi" => "pypi",
+        "ruby" | "rubygems" => "gem",
+        "php" => "composer",
+        "perl" => "cpan",
+        "go" => "golang",
+        "rust" => "cargo",
+        "java" => "maven",
+        _ => return None,
+    })
+}
+
+/// True when the component's PURL is of the CPE's language ecosystem
+/// (`pkg:npm/lodash` for a `node.js` CPE). Without a PURL it is not known.
+fn in_cpe_ecosystem(cpe_criteria: &str, component: &Component) -> bool {
+    let Some(want) = cpe_criteria
+        .split(':')
+        .nth(10)
+        .and_then(|t| purl_type_of_target(&t.to_lowercase()))
+    else {
+        return false;
+    };
+    component
+        .purl
+        .as_deref()
+        .and_then(|p| p.strip_prefix("pkg:"))
+        .and_then(|p| p.split('/').next())
+        .is_some_and(|t| t.eq_ignore_ascii_case(want))
 }
 
 /// True when the CPE product is the component name followed by `.` or `-`
@@ -684,10 +847,14 @@ fn extract_version_info(cve: &NvdCve, component: &Component) -> (AffectedVersion
                     fixed: cpe_match.version_end_excluding.clone(),
                 });
 
-                // The versionEndExcluding is often the fix version
+                // The versionEndExcluding is often the fix version. A date is
+                // not a version to upgrade to (CVE-2023-6992: `<2023-11-16`).
                 let Some(ref end_excl) = cpe_match.version_end_excluding else {
                     continue;
                 };
+                if is_date_like(end_excl) {
+                    continue;
+                }
                 if exact_listed && product != CpeMatch::Exact {
                     continue;
                 }
@@ -1264,15 +1431,13 @@ mod tests {
         assert_eq!(cpe_matches_component(crit, &comp), CpeMatch::Loose);
         let cve = openssl_cve(crit, None, Some("1.4.9"));
         assert_eq!(affects_component(&cve, &comp), Applicability::Unconfirmed);
-        // The same name as a language package is still an exact match.
-        let js = make_component("openssl.js", "1.0.0", None);
-        assert_eq!(
-            cpe_matches_component(
-                "cpe:2.3:a:openssl.js_project:openssl.js:*:*:*:*:*:node.js:*:*",
-                &js
-            ),
-            CpeMatch::Exact
-        );
+        // The same name as a language package is an exact match for a
+        // component of that ecosystem (Issue #4: only then).
+        let node = "cpe:2.3:a:openssl.js_project:openssl.js:*:*:*:*:*:node.js:*:*";
+        let mut js = make_component("openssl.js", "1.0.0", None);
+        assert_eq!(cpe_matches_component(node, &js), CpeMatch::Loose);
+        js.purl = Some("pkg:npm/openssl.js@1.0.0".to_string());
+        assert_eq!(cpe_matches_component(node, &js), CpeMatch::Exact);
     }
 
     // Review of 0.3.4: a range the version is known to be outside of must not
@@ -1352,5 +1517,309 @@ mod tests {
             .map(|v| v.cve_id)
             .collect();
         assert_eq!(ids, vec!["CVE-2099-0001".to_string()]);
+    }
+
+    // -- Issue #4 --------------------------------------------------------
+    // Configurations copied from the NVD records (2026-12-19), trimmed to the
+    // entries that matter; other products' entries are kept where present.
+
+    fn nvd_page(json: &str) -> NvdResponse {
+        serde_json::from_str(json).expect("fixture parses")
+    }
+
+    fn generic(name: &str, version: &str) -> Component {
+        let mut c = make_component(name, version, None);
+        c.purl = Some(format!("pkg:generic/{name}@{version}"));
+        c
+    }
+
+    fn findings(page: &NvdResponse, comp: &Component) -> Vec<(String, bool, Option<String>)> {
+        convert_page(page, comp)
+            .into_iter()
+            .map(|v| (v.cve_id, v.unconfirmed, v.fixed_version))
+            .collect()
+    }
+
+    const RUBY_GEM_CVES: &str = r#"{"totalResults":3,"vulnerabilities":[
+      {"cve":{"id":"CVE-2016-7798","vulnStatus":"Modified","configurations":[
+        {"nodes":[{"operator":"OR","negate":false,"cpeMatch":[
+          {"vulnerable":true,"criteria":"cpe:2.3:a:ruby-lang:openssl:*:*:*:*:*:ruby:*:*","versionEndExcluding":"2.0.0"}]}]},
+        {"nodes":[{"operator":"OR","negate":false,"cpeMatch":[
+          {"vulnerable":true,"criteria":"cpe:2.3:o:debian:debian_linux:8.0:*:*:*:*:*:*:*"}]}]}]}},
+      {"cve":{"id":"CVE-2018-16395","vulnStatus":"Modified","configurations":[
+        {"nodes":[{"operator":"OR","negate":false,"cpeMatch":[
+          {"vulnerable":true,"criteria":"cpe:2.3:a:ruby-lang:openssl:*:*:*:*:*:ruby:*:*","versionEndExcluding":"2.1.2"},
+          {"vulnerable":true,"criteria":"cpe:2.3:a:ruby-lang:ruby:*:*:*:*:*:*:*:*","versionStartIncluding":"2.5.0","versionEndIncluding":"2.5.1"}]}]}]}},
+      {"cve":{"id":"CVE-2026-27820","vulnStatus":"Analyzed","configurations":[
+        {"nodes":[{"operator":"OR","negate":false,"cpeMatch":[
+          {"vulnerable":true,"criteria":"cpe:2.3:a:ruby-lang:zlib:*:*:*:*:*:ruby:*:*","versionEndExcluding":"3.0.1"},
+          {"vulnerable":true,"criteria":"cpe:2.3:a:ruby-lang:zlib:*:*:*:*:*:ruby:*:*","versionStartIncluding":"3.1.0","versionEndExcluding":"3.1.2"}]}]}]}}]}"#;
+
+    // Issue #4: Ruby gems named `openssl` / `zlib` were confirmed on the C
+    // libraries because the product name was checked before the language.
+    #[test]
+    fn test_language_package_of_the_same_name_is_unconfirmed() {
+        let page = nvd_page(RUBY_GEM_CVES);
+        let openssl = generic("openssl", "1.0.1f");
+        assert_eq!(
+            findings(&page, &openssl),
+            vec![
+                ("CVE-2016-7798".to_string(), true, Some("2.0.0".to_string())),
+                (
+                    "CVE-2018-16395".to_string(),
+                    true,
+                    Some("2.1.2".to_string())
+                ),
+            ]
+        );
+        let zlib = generic("zlib", "1.2.11");
+        assert_eq!(
+            findings(&page, &zlib),
+            vec![(
+                "CVE-2026-27820".to_string(),
+                true,
+                Some("3.0.1".to_string())
+            )]
+        );
+        // Without a PURL the ecosystem is not known: also unconfirmed.
+        let bare = make_component("openssl", "1.0.1f", None);
+        assert!(findings(&page, &bare).iter().all(|f| f.1));
+        // The gem itself is still confirmed.
+        let mut gem = make_component("openssl", "2.1.1", None);
+        gem.purl = Some("pkg:gem/openssl@2.1.1".to_string());
+        assert_eq!(
+            findings(&page, &gem),
+            vec![(
+                "CVE-2018-16395".to_string(),
+                false,
+                Some("2.1.2".to_string())
+            )]
+        );
+    }
+
+    #[test]
+    fn test_in_cpe_ecosystem() {
+        let mut c = make_component("lodash", "4.17.20", None);
+        let node = "cpe:2.3:a:lodash:lodash:*:*:*:*:*:node.js:*:*";
+        assert!(!in_cpe_ecosystem(node, &c));
+        c.purl = Some("pkg:npm/lodash@4.17.20".to_string());
+        assert!(in_cpe_ecosystem(node, &c));
+        assert_eq!(cpe_matches_component(node, &c), CpeMatch::Exact);
+        assert!(!in_cpe_ecosystem(
+            "cpe:2.3:a:lodash:lodash:*:*:*:*:*:python:*:*",
+            &c
+        ));
+        assert!(!in_cpe_ecosystem(
+            "cpe:2.3:a:lodash:lodash:*:*:*:*:*:*:*:*",
+            &c
+        ));
+    }
+
+    const CLOUDFLARE_ZLIB: &str = r#"{"totalResults":1,"vulnerabilities":[
+      {"cve":{"id":"CVE-2023-6992","vulnStatus":"Modified","configurations":[
+        {"nodes":[{"operator":"OR","negate":false,"cpeMatch":[
+          {"vulnerable":true,"criteria":"cpe:2.3:a:cloudflare:zlib:*:*:*:*:*:*:*:*","versionEndExcluding":"2023-11-16"}]}]}]}}]}"#;
+
+    // Issue #4: `<2023-11-16` was read as `<2023.0.0-11-16`, confirming
+    // Cloudflare's zlib fork on zlib 1.2.11 and naming a date as the fix.
+    #[test]
+    fn test_date_bound_is_not_comparable() {
+        let page = nvd_page(CLOUDFLARE_ZLIB);
+        let zlib = generic("zlib", "1.2.11");
+        assert_eq!(
+            findings(&page, &zlib),
+            vec![("CVE-2023-6992".to_string(), true, None)]
+        );
+        // A date in the CPE's version field is not a version either.
+        let pinned = openssl_cve(
+            "cpe:2.3:a:cloudflare:zlib:2023-11-16:*:*:*:*:*:*:*",
+            None,
+            None,
+        );
+        assert_eq!(
+            affects_component(&pinned, &zlib),
+            Applicability::Unconfirmed
+        );
+    }
+
+    const OPENSSL_BASE_RELEASES: &str = r#"{"totalResults":1,"vulnerabilities":[
+      {"cve":{"id":"CVE-2023-3446","vulnStatus":"Modified","configurations":[
+        {"nodes":[{"operator":"OR","negate":false,"cpeMatch":[
+          {"vulnerable":true,"criteria":"cpe:2.3:a:openssl:openssl:1.0.2:-:*:*:*:*:*:*"},
+          {"vulnerable":true,"criteria":"cpe:2.3:a:openssl:openssl:1.1.1:-:*:*:*:*:*:*"},
+          {"vulnerable":true,"criteria":"cpe:2.3:a:openssl:openssl:3.0.0:-:*:*:*:*:*:*"},
+          {"vulnerable":true,"criteria":"cpe:2.3:a:openssl:openssl:3.1.0:-:*:*:*:*:*:*"},
+          {"vulnerable":true,"criteria":"cpe:2.3:a:openssl:openssl:3.1.1:-:*:*:*:*:*:*"}]}]},
+        {"operator":"AND","nodes":[
+          {"operator":"OR","negate":false,"cpeMatch":[
+            {"vulnerable":true,"criteria":"cpe:2.3:o:siemens:simatic_s7-1500_tm_mfp_firmware:*:*:*:*:*:*:*:*","versionEndExcluding":"1.1.1"}]},
+          {"operator":"OR","negate":false,"cpeMatch":[
+            {"vulnerable":false,"criteria":"cpe:2.3:h:siemens:simatic_s7-1500_tm_mfp:-:*:*:*:*:*:*:*"}]}]}]}}]}"#;
+
+    // Issue #4: NVD lists CVE-2023-3446 as `1.1.1:-` (the base release),
+    // which dropped it on 1.1.1k. A letter release of a listed base release is
+    // reported as unconfirmed; the base release itself stays confirmed.
+    #[test]
+    fn test_letter_release_of_a_base_release_cpe_is_unconfirmed() {
+        let page = nvd_page(OPENSSL_BASE_RELEASES);
+        let k = generic("openssl", "1.1.1k");
+        assert_eq!(
+            findings(&page, &k),
+            vec![("CVE-2023-3446".to_string(), true, None)]
+        );
+        let base = generic("openssl", "1.1.1");
+        assert_eq!(
+            findings(&page, &base),
+            vec![("CVE-2023-3446".to_string(), false, None)]
+        );
+        // Not a listed base release: not reported. NVD lists only base
+        // releases here, so other point releases it should cover (3.0.8)
+        // cannot be matched (a known limit of the NVD data).
+        for v in ["3.0.8", "1.1.0l", "3.2.0"] {
+            assert!(findings(&page, &generic("openssl", v)).is_empty(), "{v}");
+        }
+        // Update "*" is not the base-release form: unchanged (not affected).
+        let any_update = openssl_cve("cpe:2.3:a:openssl:openssl:1.1.1:*:*:*:*:*:*:*", None, None);
+        assert_eq!(
+            affects_component(&any_update, &k),
+            Applicability::NotAffected
+        );
+    }
+
+    #[test]
+    fn test_lookups_for_component() {
+        let with_cpe = make_component(
+            "openssl",
+            "1.0.1f",
+            Some("cpe:2.3:a:openssl:openssl:1.0.1f:*:*:*:*:*:*:*"),
+        );
+        assert_eq!(
+            lookups_for(&with_cpe),
+            vec![Lookup::Query {
+                label: "CPE",
+                param: (
+                    "cpeName",
+                    "cpe:2.3:a:openssl:openssl:1.0.1f:*:*:*:*:*:*:*".to_string()
+                ),
+            }]
+        );
+        let bare = make_component("OpenSSL", "1.1.1k", None);
+        assert_eq!(
+            lookups_for(&bare),
+            vec![
+                Lookup::Query {
+                    label: "keyword search",
+                    param: ("keywordSearch", "OpenSSL".to_string()),
+                },
+                Lookup::Query {
+                    label: "CPE search",
+                    param: (
+                        "virtualMatchString",
+                        "cpe:2.3:a:openssl:openssl".to_string()
+                    ),
+                },
+            ]
+        );
+        // A name a CPE cannot hold gets the keyword search only.
+        assert_eq!(
+            lookups_for(&make_component("zlib-ü", "1.0", None)),
+            vec![Lookup::Query {
+                label: "keyword search",
+                param: ("keywordSearch", "zlib-ü".to_string()),
+            }]
+        );
+    }
+
+    #[test]
+    fn test_cpe_name_part_escaping() {
+        assert_eq!(cpe_name_part("zlib").as_deref(), Some("zlib"));
+        assert_eq!(cpe_name_part("Foo Bar").as_deref(), Some("foo_bar"));
+        assert_eq!(
+            cpe_name_part("libxml2-utils_x.y").as_deref(),
+            Some("libxml2-utils_x.y")
+        );
+        assert_eq!(cpe_name_part("libstdc++").as_deref(), Some(r"libstdc\+\+"));
+        // Wildcards and the field separator stay literal.
+        assert_eq!(cpe_name_part("a:b*c?").as_deref(), Some(r"a\:b\*c\?"));
+        assert_eq!(cpe_name_part(r"a\b/c").as_deref(), Some(r"a\\b\/c"));
+        assert_eq!(cpe_name_part(""), None);
+        assert_eq!(cpe_name_part("zlib-ü"), None);
+        assert_eq!(cpe_name_part("a\u{7}b"), None);
+    }
+
+    // Trimmed keyword search ("openssl") and CPE search
+    // (`cpe:2.3:a:openssl:openssl`) results. On 2026-12-19 the keyword search
+    // returned 728 CVEs without CVE-2024-9143; the CPE search returned 330
+    // with it, 19 of them not in the keyword result.
+    const KEYWORD_PAGE: &str = r#"{"totalResults":2,"vulnerabilities":[
+      {"cve":{"id":"CVE-2014-0160","vulnStatus":"Analyzed","configurations":[
+        {"nodes":[{"operator":"OR","negate":false,"cpeMatch":[
+          {"vulnerable":true,"criteria":"cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*","versionStartIncluding":"1.0.1","versionEndExcluding":"1.0.1g"}]}]}]}},
+      {"cve":{"id":"CVE-2016-7798","vulnStatus":"Modified","configurations":[
+        {"nodes":[{"operator":"OR","negate":false,"cpeMatch":[
+          {"vulnerable":true,"criteria":"cpe:2.3:a:ruby-lang:openssl:*:*:*:*:*:ruby:*:*","versionEndExcluding":"2.0.0"}]}]}]}}]}"#;
+
+    const CPE_SEARCH_PAGE: &str = r#"{"totalResults":2,"vulnerabilities":[
+      {"cve":{"id":"CVE-2014-0160","vulnStatus":"Analyzed","configurations":[
+        {"nodes":[{"operator":"OR","negate":false,"cpeMatch":[
+          {"vulnerable":true,"criteria":"cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*","versionStartIncluding":"1.0.1","versionEndExcluding":"1.0.1g"}]}]}]}},
+      {"cve":{"id":"CVE-2024-9143","vulnStatus":"Analyzed","configurations":[
+        {"nodes":[{"operator":"OR","negate":false,"cpeMatch":[
+          {"vulnerable":true,"criteria":"cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*","versionStartIncluding":"1.0.2","versionEndExcluding":"1.0.2zl"},
+          {"vulnerable":true,"criteria":"cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*","versionStartIncluding":"1.1.1","versionEndExcluding":"1.1.1zb"}]}]}]}}]}"#;
+
+    // Issue #4: both lookups go through the same version check, and their
+    // findings are merged by CVE ID.
+    #[test]
+    fn test_merge_lookups_dedups_by_cve_id() {
+        let comp = generic("openssl", "1.0.1f");
+        let kw = convert_page(&nvd_page(KEYWORD_PAGE), &comp);
+        let cpe = convert_page(&nvd_page(CPE_SEARCH_PAGE), &comp);
+        // 1.0.1f is outside the CVE-2024-9143 ranges: dropped by the check.
+        assert_eq!(cpe.len(), 1);
+        let (merged, gap) = merge_lookups(vec![
+            ("keyword search", kw, None),
+            ("CPE search", cpe, None),
+        ]);
+        assert_eq!(gap, None);
+        let ids: Vec<&str> = merged.iter().map(|v| v.cve_id.as_str()).collect();
+        assert_eq!(ids, ["CVE-2014-0160", "CVE-2016-7798"]);
+
+        let k = generic("openssl", "1.1.1k");
+        let cpe = convert_page(&nvd_page(CPE_SEARCH_PAGE), &k);
+        let (merged, _) = merge_lookups(vec![
+            ("keyword search", vec![], None),
+            ("CPE search", cpe, None),
+        ]);
+        let found: Vec<(&str, bool, Option<&str>)> = merged
+            .iter()
+            .map(|v| (v.cve_id.as_str(), v.unconfirmed, v.fixed_version.as_deref()))
+            .collect();
+        assert_eq!(found, [("CVE-2024-9143", false, Some("1.1.1zb"))]);
+    }
+
+    // Issue #4: a failed lookup is a gap even when the other one found CVEs;
+    // what was found is still reported.
+    #[test]
+    fn test_merge_lookups_reports_any_failure() {
+        let comp = generic("openssl", "1.0.1f");
+        let kw = convert_page(&nvd_page(KEYWORD_PAGE), &comp);
+        let (merged, gap) = merge_lookups(vec![
+            ("keyword search", kw, None),
+            ("CPE search", vec![], Some("could not connect".to_string())),
+        ]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(gap.as_deref(), Some("CPE search: could not connect"));
+        let (_, gap) = merge_lookups(vec![
+            ("keyword search", vec![], Some("HTTP 503".to_string())),
+            ("CPE search", vec![], Some("HTTP 503".to_string())),
+        ]);
+        assert_eq!(
+            gap.as_deref(),
+            Some("keyword search: HTTP 503; CPE search: HTTP 503")
+        );
+        // A single lookup (CPE given) keeps the old, unprefixed message.
+        let (_, gap) = merge_lookups(vec![("CPE", vec![], Some("HTTP 404".to_string()))]);
+        assert_eq!(gap.as_deref(), Some("HTTP 404"));
     }
 }

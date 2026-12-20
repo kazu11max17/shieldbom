@@ -187,7 +187,8 @@ fn describe_request_error(e: &reqwest::Error) -> &'static str {
 /// Strategy:
 /// 1. Components whose PURL type OSV.dev covers: query OSV.
 /// 2. Components without a PURL, or with a PURL OSV has no data for
-///    (e.g. `pkg:generic`): query NVD via CPE, falling back to keyword search.
+///    (e.g. `pkg:generic`): query NVD via CPE; without a CPE, by keyword and
+///    by a CPE search for `<name>:<name>`.
 ///    With `use_nvd`, NVD is queried for every component.
 /// 3. Deduplicate: when both sources return the same CVE, merge them
 ///    (prefer OSV for fix_version, NVD for CVSS scores).

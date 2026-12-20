@@ -216,7 +216,9 @@ impl VersionRange {
         let mut unparsed = false;
         let mut parse = |s: Option<&str>| {
             let s = s?;
-            let v = SemVer::parse(s);
+            // A date ("2023-11-16") would parse as 2023.0.0 with a pre-release
+            // tag and be compared as a version; treat it as not comparable.
+            let v = SemVer::parse(s).filter(|_| !is_date_like(s));
             if v.is_none() {
                 unparsed = true;
             }
@@ -278,6 +280,24 @@ impl VersionRange {
             && self.end_including.is_none()
             && self.end_excluding.is_none()
     }
+}
+
+/// True for a date written as `YYYY-MM-DD` or `YYYY-MM`. NVD uses dates as
+/// version boundaries for projects without releases (CVE-2023-6992,
+/// cloudflare zlib `<2023-11-16`); [`SemVer::parse`] would misread them as
+/// `2023.0.0` with a pre-release tag.
+pub(crate) fn is_date_like(s: &str) -> bool {
+    let parts: Vec<&str> = s.trim().split('-').collect();
+    let num = |p: &str, len: std::ops::RangeInclusive<usize>, max: u32| {
+        len.contains(&p.len())
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u32>().is_ok_and(|n| (1..=max).contains(&n))
+    };
+    matches!(parts.len(), 2 | 3)
+        && parts[0].len() == 4
+        && parts[0].bytes().all(|b| b.is_ascii_digit())
+        && num(parts[1], 1..=2, 12)
+        && parts.get(2).is_none_or(|d| num(d, 1..=2, 31))
 }
 
 /// Suffixes NVD adds to vendor and product names.
@@ -385,6 +405,29 @@ pub struct CpeParts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Issue #4: dates used as NVD boundaries are not versions.
+    #[test]
+    fn test_is_date_like() {
+        for d in ["2023-11-16", "2023-1-6", "2023-11"] {
+            assert!(is_date_like(d), "{d}");
+        }
+        for v in [
+            "1.2.11",
+            "1.0.2-rc1",
+            "2023.11.16",
+            "20231116",
+            "2023-13-01",
+            "2023-11-32",
+            "1-2-3",
+            "2.0-beta",
+        ] {
+            assert!(!is_date_like(v), "{v}");
+        }
+        let r = VersionRange::from_nvd(None, None, None, Some("2023-11-16"));
+        assert!(r.unparsed);
+        assert!(!r.contains(&SemVer::parse("1.2.11").unwrap()));
+    }
 
     // -- SemVer parsing tests --
 

@@ -7,7 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- NVD lookups for components without a CPE now also search by CPE (`virtualMatchString`
+  `cpe:2.3:a:<name>:<name>`, the name escaped as CPE 2.3 requires) in addition to the keyword
+  search, and combine the results by CVE ID (#4). The keyword search only finds CVEs whose
+  description contains the name: on OpenSSL 1.1.1k it missed CVE-2024-9143 and others. Both
+  results go through the same product and version checks. If either lookup fails, the
+  component is reported as a scan gap with the lookup named; the findings of the other lookup
+  are still shown. Such components now take two NVD requests instead of one, so NVD scans of
+  SBOMs without CPEs take about twice as long (about 6.5 seconds more per component without an
+  API key). Components with a CPE are looked up as before. A name that cannot be written as
+  a CPE (non-ASCII) gets the keyword search only.
+
 ### Fixed
+- NVD findings for a language package of the same name are no longer confirmed on a C/C++
+  component (#4). The Ruby `openssl` gem's CVE-2016-7798 and CVE-2018-16395 were confirmed on
+  OpenSSL, and the Ruby `zlib` gem's CVE-2026-27820 on zlib, because the product name was
+  checked before the CPE's target software. They are now unconfirmed unless the component's
+  PURL is of that ecosystem (`pkg:gem` for `ruby`, `pkg:npm` for `node.js`, ...). A component
+  without a PURL that has the same name as such a package is also unconfirmed now.
+- NVD version boundaries written as dates (`2023-11-16`) are no longer compared as versions
+  (#4). `<2023-11-16` was read as an upper bound of 2023.0.0, so CVE-2023-6992 (Cloudflare's
+  zlib fork) was confirmed on zlib 1.2.11 with "2023-11-16" as the fixed version. Such findings
+  are now unconfirmed, and a date is not given as the fixed version (the NVD range itself is
+  still listed under `affected_versions`).
+- A letter release (OpenSSL `1.1.1k`) is no longer dropped when NVD lists only its base
+  release with no update (`cpe:2.3:a:openssl:openssl:1.1.1:-`), as for CVE-2023-3446 (#4). It
+  is now reported as unconfirmed, since the CPE does not say which letter releases are
+  affected.
 - The severity counts now include findings with no severity score or a CVSS score of 0.0
   (NONE), so they add up to the total number of findings (#4). The table summary line, the HTML and CRA report cards and the
   CRA evidence text show these as Unknown, and the JSON `stats` has a new `unknown` field.
