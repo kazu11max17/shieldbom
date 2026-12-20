@@ -265,6 +265,14 @@ pub async fn match_offline(components: &[Component]) -> Result<crate::db::Offlin
     crate::db::lookup_offline(components)
 }
 
+/// [`match_offline`] with the database at `db_path` (`scan --db`).
+pub async fn match_offline_with_path(
+    components: &[Component],
+    db_path: &std::path::Path,
+) -> Result<crate::db::OfflineLookup> {
+    crate::db::lookup_offline_with_path(components, db_path)
+}
+
 /// Identity of a component for merging findings: name, version and PURL.
 /// Two SBOM entries with the same name but another version or another
 /// package type (`pkg:npm/foo` and `pkg:pypi/foo`) are different components;

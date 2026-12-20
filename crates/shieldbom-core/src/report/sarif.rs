@@ -63,7 +63,8 @@ struct SarifRun {
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct SarifInvocation {
-    /// False when at least one vulnerability lookup failed.
+    /// False when at least one vulnerability lookup failed, or an offline
+    /// scan left components unchecked.
     execution_successful: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tool_execution_notifications: Vec<SarifNotification>,
@@ -85,10 +86,15 @@ struct SarifNotificationMessage {
 #[serde(rename_all = "camelCase")]
 struct SarifRunPropertyBag {
     disclaimer: String,
-    /// False when some lookups failed: `results` is then a lower bound.
+    /// False when some lookups failed, or an offline scan left components
+    /// unchecked: `results` is then a lower bound.
     scan_complete: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     scan_gaps: Vec<String>,
+    /// Offline scans: components the local database snapshot has no data
+    /// for. They were not checked.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    not_in_snapshot: Vec<String>,
     /// Components whose empty result could not be verified (not a failure).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unverified: Vec<String>,
@@ -337,18 +343,27 @@ impl SarifLog {
                 artifacts,
                 results,
                 invocations: vec![SarifInvocation {
-                    execution_successful: report.is_complete(),
+                    execution_successful: every_component_checked(report),
                     tool_execution_notifications: gap_notifications(report),
                 }],
                 properties: Some(SarifRunPropertyBag {
                     disclaimer: report.disclaimer.clone(),
-                    scan_complete: report.is_complete(),
+                    scan_complete: every_component_checked(report),
                     scan_gaps: super::scan_gap_lines(report),
+                    not_in_snapshot: report.not_in_snapshot.clone(),
                     unverified: report.unverified.clone(),
                 }),
             }],
         }
     }
+}
+
+/// Whether every component was looked up. Components an offline scan could
+/// not check are treated like failed lookups: a CI system that reads only
+/// the SARIF must not see a complete scan. (The exit code is unchanged: it
+/// follows [`AnalysisReport::is_complete`].)
+fn every_component_checked(report: &AnalysisReport) -> bool {
+    report.is_complete() && report.not_in_snapshot.is_empty()
 }
 
 /// One notification per listed failed lookup, plus one stating how many were
@@ -376,6 +391,22 @@ fn gap_notifications(report: &AnalysisReport) -> Vec<SarifNotification> {
         .saturating_sub(super::MAX_LISTED_GAPS);
     if unlisted > 0 {
         notes.push(note(format!("{unlisted} more failed lookup(s) not listed")));
+    }
+    if !report.not_in_snapshot.is_empty() {
+        let names = &report.not_in_snapshot;
+        let mut listed: Vec<String> = names
+            .iter()
+            .take(super::MAX_LISTED_GAPS)
+            .map(|n| super::single_line(n))
+            .collect();
+        if names.len() > super::MAX_LISTED_GAPS {
+            listed.push(format!("and {} more", names.len() - super::MAX_LISTED_GAPS));
+        }
+        notes.push(note(format!(
+            "{} component(s) are not in the local database snapshot and were not checked for vulnerabilities (offline scan): {}",
+            names.len(),
+            listed.join(", ")
+        )));
     }
     if !report.unverified.is_empty() {
         notes.push(SarifNotification {
@@ -858,6 +889,59 @@ mod tests {
             notes[50]["message"]["text"],
             "1 more failed lookup(s) not listed"
         );
+    }
+
+    // Issue: offline scans that skipped components reported a complete scan.
+    #[test]
+    fn test_sarif_marks_offline_components_not_in_snapshot() {
+        let report = sample_report(vec![])
+            .with_offline(true)
+            .with_not_in_snapshot(vec![
+                "openssl@3.0.8".to_string(),
+                "mbedtls@3.3.0".to_string(),
+            ]);
+        assert!(report.is_complete(), "no failed lookup");
+        let json: serde_json::Value =
+            serde_json::from_str(&to_sarif_string(&report).unwrap()).unwrap();
+        let run = &json["runs"][0];
+        assert_eq!(run["properties"]["scanComplete"], false);
+        assert_eq!(run["properties"]["notInSnapshot"][1], "mbedtls@3.3.0");
+        assert!(run["properties"].get("scanGaps").is_none());
+        let invocation = &run["invocations"][0];
+        assert_eq!(invocation["executionSuccessful"], false);
+        let notes = invocation["toolExecutionNotifications"].as_array().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["level"], "error");
+        let text = notes[0]["message"]["text"].as_str().unwrap();
+        assert!(text.starts_with("2 component(s) are not in the local database snapshot"));
+        assert!(text.ends_with(": openssl@3.0.8, mbedtls@3.3.0"));
+    }
+
+    #[test]
+    fn test_sarif_offline_scan_with_every_component_checked_is_complete() {
+        let report = sample_report(vec![]).with_offline(true);
+        let json: serde_json::Value =
+            serde_json::from_str(&to_sarif_string(&report).unwrap()).unwrap();
+        let run = &json["runs"][0];
+        assert_eq!(run["properties"]["scanComplete"], true);
+        assert!(run["properties"].get("notInSnapshot").is_none());
+        assert_eq!(run["invocations"][0]["executionSuccessful"], true);
+    }
+
+    #[test]
+    fn test_sarif_not_in_snapshot_list_is_capped() {
+        let names: Vec<String> = (0..55).map(|i| format!("c{i}@1")).collect();
+        let report = sample_report(vec![]).with_not_in_snapshot(names);
+        let json: serde_json::Value =
+            serde_json::from_str(&to_sarif_string(&report).unwrap()).unwrap();
+        let text = json["runs"][0]["invocations"][0]["toolExecutionNotifications"][0]["message"]
+            ["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(text.starts_with("55 component(s)"));
+        assert!(text.contains("c49@1, and 5 more"));
+        assert!(!text.contains("c50@1"));
     }
 
     // Unverified is a warning, not a failure: execution still succeeded.

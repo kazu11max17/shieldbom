@@ -811,8 +811,6 @@ fn extract_version_info(cve: &NvdCve, component: &Component) -> (AffectedVersion
     let mut display_parts = Vec::new();
     let mut ranges = Vec::new();
     let component_version = SemVer::parse(&component.version);
-    // Another product's fix is never named when this product is listed.
-    let exact_listed = best_product_match(cve, component) == CpeMatch::Exact;
     // Fix of the range that contains the component's version. NVD lists one
     // range per release line; the first one is not necessarily ours (3.0.8 was
     // told to upgrade to 1.0.2zq).
@@ -855,7 +853,11 @@ fn extract_version_info(cve: &NvdCve, component: &Component) -> (AffectedVersion
                 if is_date_like(end_excl) {
                     continue;
                 }
-                if exact_listed && product != CpeMatch::Exact {
+                // A loose match may be another product (the Ruby `openssl`
+                // gem for OpenSSL, CVE-2016-7798): its fix is not a version
+                // of this component, even when no other entry is ours. The
+                // range itself is still listed above.
+                if product != CpeMatch::Exact {
                     continue;
                 }
                 let range = VersionRange::from_nvd(
@@ -1488,6 +1490,48 @@ mod tests {
         assert_eq!(extract_version_info(&cve, &comp).1, None);
     }
 
+    // A finding that only loosely matches (another product's CPE) names no
+    // fix: the gem's 2.0.0 is not an OpenSSL release. The raw range stays.
+    // A same-product finding that is unconfirmed for its version keeps the
+    // fix of its single range.
+    #[test]
+    fn test_loose_only_finding_has_no_fixed_version() {
+        let comp = generic("openssl", "1.0.1f");
+        let gem = openssl_cve(
+            "cpe:2.3:a:ruby-lang:openssl:*:*:*:*:*:ruby:*:*",
+            None,
+            Some("2.0.0"),
+        );
+        assert_eq!(affects_component(&gem, &comp), Applicability::Unconfirmed);
+        let (affected, fixed) = extract_version_info(&gem, &comp);
+        assert_eq!(fixed, None);
+        assert_eq!(affected.ranges.len(), 1);
+        assert_eq!(affected.ranges[0].fixed.as_deref(), Some("2.0.0"));
+        assert!(affected.display.contains("2.0.0"));
+        // `-` extension of the name (`openssl-feedstock`): also no fix.
+        let feedstock = openssl_cve(
+            "cpe:2.3:a:conda-forge:openssl-feedstock:*:*:*:*:*:*:*:*",
+            Some("1.0.0"),
+            Some("1.0.2"),
+        );
+        assert_eq!(
+            affects_component(&feedstock, &comp),
+            Applicability::Unconfirmed
+        );
+        assert_eq!(extract_version_info(&feedstock, &comp).1, None);
+        // Same product, version not comparable: the single range's fix stays.
+        let vendor_build = generic("openssl", "vendor-build-7");
+        let exact = openssl_cve(
+            "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*",
+            Some("1.0.1"),
+            Some("1.0.1g"),
+        );
+        assert_eq!(
+            extract_version_info(&exact, &vendor_build).1.as_deref(),
+            Some("1.0.1g")
+        );
+    }
+
     // Review of 0.3.4: an unparseable component version no longer confirms
     // a CVE whose only matching CPE is another product's.
     #[test]
@@ -1564,22 +1608,14 @@ mod tests {
         assert_eq!(
             findings(&page, &openssl),
             vec![
-                ("CVE-2016-7798".to_string(), true, Some("2.0.0".to_string())),
-                (
-                    "CVE-2018-16395".to_string(),
-                    true,
-                    Some("2.1.2".to_string())
-                ),
+                ("CVE-2016-7798".to_string(), true, None),
+                ("CVE-2018-16395".to_string(), true, None),
             ]
         );
         let zlib = generic("zlib", "1.2.11");
         assert_eq!(
             findings(&page, &zlib),
-            vec![(
-                "CVE-2026-27820".to_string(),
-                true,
-                Some("3.0.1".to_string())
-            )]
+            vec![("CVE-2026-27820".to_string(), true, None)]
         );
         // Without a PURL the ecosystem is not known: also unconfirmed.
         let bare = make_component("openssl", "1.0.1f", None);

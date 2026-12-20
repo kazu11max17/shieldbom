@@ -359,7 +359,7 @@
           <td>{% if vuln.cvss_score %}{{ vuln.cvss_score }}{% else %}-{% endif %}</td>
           <td>{{ vuln.component_name }} @ {{ vuln.component_version }}</td>
           <td class="description">{{ vuln.description_truncated }}</td>
-          <td>{% if vuln.fixed_version %}<span class="remediation">Upgrade to {{ vuln.fixed_version }}</span>{% else %}<em style="color:#9e9e9e">No fix available</em>{% endif %}</td>
+          <td>{% if vuln.fixed_version %}<span class="remediation">Upgrade to {{ vuln.fixed_version }}</span>{% else %}<em style="color:#9e9e9e">No fixed version known</em>{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>

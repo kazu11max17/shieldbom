@@ -965,7 +965,7 @@ mod tests {
         );
         let html = render_cra(&report, &ProductMetadata::default()).unwrap();
 
-        assert!(html.contains("No fix available"));
+        assert!(html.contains("No fixed version known"));
     }
 
     #[test]

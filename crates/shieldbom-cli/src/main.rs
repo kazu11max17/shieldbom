@@ -47,65 +47,19 @@ mod commands {
             );
         }
 
-        // DB staleness check (offline mode only; online mode uses live APIs)
-        if args.offline {
-            let db_path = db::default_db_path()?;
-            if !db_path.exists() {
-                eprintln!(
-                    "Error: Local vulnerability database not found at {}.\n\
-                     Run 'shieldbom db update' first.",
-                    db_path.display()
-                );
-                std::process::exit(2);
-            }
-            match db::db_state(&db_path) {
-                db::DbState::Current => {}
-                db::DbState::Outdated => {
-                    eprintln!(
-                        "Error: The local vulnerability database at {} was created by an \
-                         older version of ShieldBOM (or is not a ShieldBOM database) and \
-                         cannot be used by this version.\n\
-                         Run 'shieldbom db update' to rebuild it.",
-                        db_path.display()
-                    );
-                    std::process::exit(2);
-                }
-                db::DbState::Unreadable => {
-                    eprintln!(
-                        "Error: {} is not a readable ShieldBOM database (not SQLite, or \
-                         damaged).\n\
-                         Remove or replace that file, then run 'shieldbom db update'.",
-                        db_path.display()
-                    );
-                    std::process::exit(2);
-                }
-            }
-            match db::staleness_days() {
-                None if !args.allow_stale => {
-                    eprintln!(
-                        "Error: The local vulnerability database at {} has no record of a \
-                         complete update.\n\
-                         Run 'shieldbom db update', or pass --allow-stale to use it anyway.",
-                        db_path.display()
-                    );
-                    std::process::exit(2);
-                }
-                Some(days) if days >= 30 && !args.allow_stale => {
-                    eprintln!(
-                        "Error: Vulnerability database is {days} days old (last updated >30 days ago).\n\
-                         Run 'shieldbom db update' to refresh, or pass --allow-stale to override."
-                    );
-                    std::process::exit(2);
-                }
-                Some(days) if days >= 7 => {
-                    eprintln!(
-                        "Warning: Vulnerability database is {days} days old. \
-                         Run 'shieldbom db update' to refresh."
-                    );
-                }
-                _ => {}
-            }
-        }
+        // DB checks (offline mode only; online mode uses live APIs). With
+        // --db, that file is used and nothing else: a missing or unusable
+        // file is an error, never a fallback to the default database.
+        let db_path = if args.offline {
+            let db_path = match &args.db {
+                Some(path) => path.clone(),
+                None => db::default_db_path()?,
+            };
+            check_offline_db(&db_path, args.db.is_some(), args.allow_stale);
+            Some(db_path)
+        } else {
+            None
+        };
 
         let sbom = match parser::parse_sbom(&args.file) {
             Ok(sbom) => sbom,
@@ -128,10 +82,10 @@ mod commands {
             std::process::exit(2);
         }
 
-        let (vulns, scan_gaps, unverified, not_in_snapshot) = if args.offline {
+        let (vulns, scan_gaps, unverified, not_in_snapshot) = if let Some(db_path) = &db_path {
             // A failed lookup must not look like an ordinary exit 1 ("issues
             // found"): the scan did not complete.
-            let lookup = match vuln::match_offline(&sbom.components).await {
+            let lookup = match vuln::match_offline_with_path(&sbom.components, db_path).await {
                 Ok(lookup) => lookup,
                 Err(e) => {
                     eprintln!("Error: offline lookup failed: {e:#}");
@@ -228,6 +182,92 @@ mod commands {
         }
 
         Ok(())
+    }
+
+    /// Exits with 2 unless the database at `db_path` can be used for an
+    /// offline scan. `custom` is true for `--db`: `db update` writes only the
+    /// default database, so the hints for that file differ.
+    fn check_offline_db(db_path: &std::path::Path, custom: bool, allow_stale: bool) {
+        let shown = db_path.display();
+        // How to get a usable file at this path.
+        let rebuild = if custom {
+            "Create a current database with 'shieldbom db update' and \
+             'shieldbom db export <FILE>', then pass that file with --db."
+        } else {
+            "Run 'shieldbom db update' to rebuild it."
+        };
+        if !db_path.exists() {
+            if custom {
+                eprintln!("Error: Database file given with --db not found: {shown}.");
+            } else {
+                eprintln!(
+                    "Error: Local vulnerability database not found at {shown}.\n\
+                     Run 'shieldbom db update' first."
+                );
+            }
+            std::process::exit(2);
+        }
+        match db::db_state(db_path) {
+            db::DbState::Current => {}
+            db::DbState::Outdated => {
+                eprintln!(
+                    "Error: The local vulnerability database at {shown} was created by an \
+                     older version of ShieldBOM (or is not a ShieldBOM database) and \
+                     cannot be used by this version.\n{rebuild}"
+                );
+                std::process::exit(2);
+            }
+            db::DbState::Unreadable => {
+                if custom {
+                    eprintln!(
+                        "Error: {shown} (given with --db) is not a readable ShieldBOM \
+                         database (not SQLite, damaged, or not a file)."
+                    );
+                } else {
+                    eprintln!(
+                        "Error: {shown} is not a readable ShieldBOM database (not SQLite, or \
+                         damaged).\n\
+                         Remove or replace that file, then run 'shieldbom db update'."
+                    );
+                }
+                std::process::exit(2);
+            }
+        }
+        let refresh = if custom {
+            "Export a fresh database with 'shieldbom db update' and 'shieldbom db export <FILE>'"
+        } else {
+            "Run 'shieldbom db update'"
+        };
+        // The default database keeps its messages; a --db file is named.
+        let at = if custom {
+            format!(" at {shown}")
+        } else {
+            String::new()
+        };
+        match db::staleness_days_at(db_path) {
+            None if !allow_stale => {
+                eprintln!(
+                    "Error: The local vulnerability database at {shown} has no record of a \
+                     complete update.\n\
+                     {refresh}, or pass --allow-stale to use it anyway."
+                );
+                std::process::exit(2);
+            }
+            Some(days) if days >= 30 && !allow_stale => {
+                eprintln!(
+                    "Error: Vulnerability database{at} is {days} days old (last updated >30 days ago).\n\
+                     {refresh} to refresh, or pass --allow-stale to override."
+                );
+                std::process::exit(2);
+            }
+            Some(days) if days >= 7 => {
+                eprintln!(
+                    "Warning: Vulnerability database{at} is {days} days old. \
+                     {refresh} to refresh."
+                );
+            }
+            _ => {}
+        }
     }
 
     /// Failed lookups go to stderr unconditionally: a quiet "0 vulnerabilities"

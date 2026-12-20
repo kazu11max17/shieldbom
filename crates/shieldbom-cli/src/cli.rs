@@ -58,8 +58,9 @@ pub struct ScanArgs {
     #[arg(long)]
     pub nvd: bool,
 
-    /// Path to local vulnerability database
-    #[arg(long)]
+    /// Path to the local vulnerability database for --offline (default:
+    /// ~/.shieldbom/vuln.db), e.g. a file made with 'shieldbom db export'
+    #[arg(long, requires = "offline")]
     pub db: Option<PathBuf>,
 
     /// Allow scanning with a stale local database (more than 30 days old, or never
@@ -247,6 +248,30 @@ mod tests {
             Some("Signed OTA over HTTPS")
         );
         assert!(meta.missing_identification().is_empty());
+    }
+
+    // --db is read only by offline scans; on an online scan it would be
+    // silently ignored, so clap rejects it (exit 2).
+    #[test]
+    fn db_option_requires_offline() {
+        let cli = Cli::try_parse_from([
+            "shieldbom",
+            "scan",
+            "sbom.json",
+            "--offline",
+            "--db",
+            "/tmp/x.db",
+        ])
+        .unwrap();
+        let Commands::Scan(args) = cli.command else {
+            panic!("expected the scan subcommand");
+        };
+        assert_eq!(args.db, Some(PathBuf::from("/tmp/x.db")));
+
+        let err = Cli::try_parse_from(["shieldbom", "scan", "sbom.json", "--db", "/tmp/x.db"])
+            .err()
+            .expect("--db without --offline is rejected");
+        assert_eq!(err.exit_code(), 2);
     }
 
     #[test]

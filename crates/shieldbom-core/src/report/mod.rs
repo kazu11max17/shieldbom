@@ -102,7 +102,7 @@ impl ProductMetadata {
 /// Strips ANSI sequences and replaces every remaining control character
 /// (newline, carriage return, backspace, C1 controls) with a space, so an SBOM
 /// string cannot forge or overwrite lines of the output.
-fn single_line(s: &str) -> String {
+pub(crate) fn single_line(s: &str) -> String {
     strip_ansi(s)
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })

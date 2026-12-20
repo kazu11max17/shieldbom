@@ -563,12 +563,16 @@ pub fn info() -> Result<String> {
 /// Returns `None` if the database does not exist or has never been updated.
 /// Returns `Some(days)` where days >= 0.
 pub fn staleness_days() -> Option<i64> {
-    let db_path = default_db_path().ok()?;
+    staleness_days_at(&default_db_path().ok()?)
+}
+
+/// [`staleness_days`] for the database at `db_path` (`scan --db`).
+pub fn staleness_days_at(db_path: &Path) -> Option<i64> {
     if !db_path.exists() {
         return None;
     }
 
-    let conn = Connection::open(&db_path).ok()?;
+    let conn = Connection::open(db_path).ok()?;
     let last_updated = get_metadata(&conn, "last_updated")?;
 
     // Try RFC 3339 first (e.g. "2024-01-01T00:00:00Z"), then date-only
@@ -1530,6 +1534,22 @@ mod tests {
         // but we can test the helper date-parsing logic directly.
         let result = chrono::DateTime::parse_from_rfc3339("not-a-date");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_staleness_days_at_reads_the_given_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.db");
+        assert_eq!(staleness_days_at(&path), None);
+        let conn = open_db(&path).unwrap();
+        assert_eq!(staleness_days_at(&path), None, "never updated");
+        let ten_days_ago = (chrono::Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+        conn.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES ('last_updated', ?1)",
+            params![ten_days_ago],
+        )
+        .unwrap();
+        assert_eq!(staleness_days_at(&path), Some(10));
     }
 
     #[test]

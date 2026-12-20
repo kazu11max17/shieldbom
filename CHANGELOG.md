@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- `scan --db <FILE>` now requires `--offline`. It was accepted on online scans, which do not
+  read a local database, and had no effect there.
 - NVD lookups for components without a CPE now also search by CPE (`virtualMatchString`
   `cpe:2.3:a:<name>:<name>`, the name escaped as CPE 2.3 requires) in addition to the keyword
   search, and combine the results by CVE ID (#4). The keyword search only finds CVEs whose
@@ -20,6 +22,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a CPE (non-ASCII) gets the keyword search only.
 
 ### Fixed
+- `scan --offline --db <FILE>` now uses that database file. The option was ignored and
+  `~/.shieldbom/vuln.db` was always read. The file goes through the same checks as the default
+  database (not found, unreadable, older format, no complete update, age), each of which
+  stops the scan with exit code 2 and names the file; there is no fallback to the default
+  database. Scans without `--db` are unchanged.
+- SARIF output of an offline scan that could not check some components (not in the local
+  database snapshot) no longer reports a complete scan. It now has `scanComplete: false` and
+  `invocations[].executionSuccessful: false`, as for failed online lookups, an error
+  notification listing those components (the first 50, with a count of the rest), and the
+  full list in the run property `notInSnapshot`. The exit code is unchanged.
+- An unconfirmed NVD finding that NVD lists only for a similarly named product (a language
+  package such as the Ruby `openssl` gem, or a name continued with `.` or `-`) no longer
+  gives that product's fix as the fixed version: OpenSSL 1.0.1f was told to upgrade to 2.0.0
+  for CVE-2016-7798. The fixed version is now empty; NVD's range is still listed under
+  `affected_versions`. Unconfirmed findings for the component's own product (a version range
+  that cannot be compared, a letter release) keep the fixed version as before.
+- The CRA report says "No fixed version known" instead of "No fix available" when a finding
+  has no fixed version: an empty fixed version does not mean that no fix exists.
 - NVD findings for a language package of the same name are no longer confirmed on a C/C++
   component (#4). The Ruby `openssl` gem's CVE-2016-7798 and CVE-2018-16395 were confirmed on
   OpenSSL, and the Ruby `zlib` gem's CVE-2026-27820 on zlib, because the product name was
