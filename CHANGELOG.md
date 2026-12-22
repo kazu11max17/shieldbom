@@ -8,11 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 If you ran an online scan with 0.3.9 or earlier, re-run it with this release or later and
-regenerate any CRA report if the SBOM has components with four-part versions (such as Rails
-`5.2.4.2`), or components whose releases use them (Rails `5.2.4` is affected too). This
-applies to every component looked up in NVD: all of them with `--nvd`, and without it those
-that have no PURL, a PURL that OSV.dev does not cover (`pkg:generic`, `pkg:github`, `pkg:apk`
-and others), or a `pkg:deb` PURL without an `upstream` qualifier.
+regenerate any CRA report. The changes mostly concern components with a four-part version
+(such as Rails `5.2.4.2`) or a suffix after a `-` (such as the package revisions `1.36.1-r0`
+and `1.2.3-1`), but a component with a plain version is also affected when NVD's version
+boundary has a fourth number or a suffix. This applies to every component looked up in NVD:
+all of them with `--nvd`, and without it those that have no PURL, a PURL that OSV.dev does not
+cover (`pkg:generic`, `pkg:github`, `pkg:apk` and others), or a `pkg:deb` PURL without an
+`upstream` qualifier.
 
 ### Fixed
 - NVD lookups now compare the fourth number of a version (`1.2.3.4`). It was ignored, so
@@ -21,6 +23,18 @@ and others), or a `pkg:deb` PURL without an `upstream` qualifier.
   that ends at `1.2.3.5` was reported on `1.2.3.9`. Thanks to @Pierre-Gronau-ndaal for
   reporting this in [#3](https://github.com/kazu11max17/shieldbom/pull/3); the fix itself was
   written here from the bug description.
+- NVD lookups now read a package revision (Alpine `1.2.3-r0`, Debian `1.2.3-1`, RPM
+  `1.2.3-150.el8`) as a build of that release. It was read as a pre-release, which comes before
+  `1.2.3`: a CVE that starts at 1.2.3, or that NVD lists for 1.2.3 only, was not reported, with
+  no warning in the scan result, and a CVE fixed in 1.2.3 was reported. OpenSSL `3.0.0-1` with a
+  `pkg:generic` PURL and a CPE showed no findings at all, and the CRA report issued `PASS` for
+  "Delivered without known exploitable vulnerabilities"; it now shows 80 unconfirmed findings
+  (December 2026) and `REVIEW`. A suffix is read as a revision when it is `-r` and a number, or
+  when the PURL is a distribution package (`pkg:apk`, `pkg:deb`, `pkg:rpm` and others). Suffixes
+  that start with a word such as `rc` or `beta` are still pre-releases, and so is every suffix
+  in ecosystems that use semver (`pkg:npm`, `pkg:cargo`, `pkg:golang`, `pkg:nuget` and others).
+  Fixes backported by a distribution are not known to ShieldBOM, so a CVE the distribution has
+  already fixed can still be reported.
 
 ### Changed
 - When NVD names only the three-part release (`5.2.4`, or "up to and including 5.2.4"), a
@@ -31,7 +45,18 @@ and others), or a `pkg:deb` PURL without an `upstream` qualifier.
   from a later fourth number on (`>=1.2.3.1`). If your SBOM leaves out the fourth number, add
   it.
 - A fourth part that is not a number (`5.2.4.Final`) cannot be ordered against `5.2.4.3`, so
-  such a match is now unconfirmed. Offline scans are not changed.
+  such a match is now unconfirmed.
+- When it is not clear whether a suffix is a revision or a pre-release (such as `1.2.3-1` with
+  `pkg:generic`, `pkg:pypi` or no PURL, or an RPM release like `1.2.3-0.1.rc1`), both are tried.
+  A CVE that applies in only one of the two is reported as unconfirmed, and no fixed version is
+  given when the two lead to different ones. Some of these were confirmed before, so for a CVE
+  in the CISA KEV catalogue the CRA report now issues `REVIEW` instead of `FAIL`.
+- When only NVD's boundary has a suffix that may be a revision (`<6.2.3-25426`), a component at
+  `6.2.3` is now reported as unconfirmed, except in the semver ecosystems above. It was not
+  reported, or, for a boundary like `>=6.2.3-1`, confirmed (`REVIEW` instead of `FAIL` in the
+  CRA report, as above).
+
+Offline scans are not changed by any of the above.
 
 ## [0.3.9] - 2026-12-21
 

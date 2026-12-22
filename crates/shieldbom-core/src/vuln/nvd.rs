@@ -9,8 +9,8 @@ use crate::models::{
     AffectedVersions, Component, ScanGap, Severity, VersionRangeInfo, VulnMatch, VulnSource,
 };
 use crate::version::{
-    fuzzy_vendor_match, has_unread_fourth_part, is_date_like, parse_cpe_parts, SemVer,
-    VersionRange, NVD_NAME_SUFFIXES,
+    fuzzy_vendor_match, has_prerelease_word, has_unread_fourth_part, is_date_like,
+    is_prerelease_suffix, parse_cpe_parts, SemVer, Suffix, VersionRange, NVD_NAME_SUFFIXES,
 };
 
 const NVD_API_URL: &str = "https://services.nvd.nist.gov/rest/json/cves/2.0";
@@ -486,16 +486,75 @@ enum Applicability {
     NotAffected,
 }
 
+/// PURL types that use semver: a suffix is a pre-release. Not here: PyPI
+/// (`1.0-1` is a post-release), Composer (`-p1` is a patch), CRAN (`7.3-60`
+/// is a plain number) and gems (`-x86_64-linux` is a platform).
+const SEMVER_PURL_TYPES: [&str; 7] = ["cargo", "cocoapods", "golang", "hex", "npm", "nuget", "pub"];
+
+/// PURL types of distribution packages: a suffix is a package revision.
+const REVISION_PURL_TYPES: [&str; 5] = ["alpm", "apk", "deb", "opkg", "rpm"];
+
+/// How the suffix of the component's version can be read. `1.2.3-1` is a
+/// revision for a Debian package and a pre-release for an npm one; when
+/// nothing tells them apart, both readings are returned. A version without a
+/// suffix gets both too, for boundaries that have one (`<1.2.3-5`).
+fn suffix_readings(component: &Component) -> &'static [Suffix] {
+    const BOTH: &[Suffix] = &[Suffix::Revision, Suffix::PreRelease];
+    let version = component.version.as_str();
+    let purl_type = component
+        .purl
+        .as_deref()
+        .and_then(|p| p.strip_prefix("pkg:"))
+        .and_then(|p| p.split('/').next())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if SEMVER_PURL_TYPES.contains(&purl_type.as_str()) {
+        return &[Suffix::PreRelease];
+    }
+    let Some((_, suffix)) = version.split_once('-') else {
+        return BOTH;
+    };
+    if is_prerelease_suffix(suffix) {
+        return &[Suffix::PreRelease];
+    }
+    // Alpine and Gentoo: `-r0`.
+    let r_number = suffix
+        .strip_prefix('r')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    // RPM packages of a pre-release have a release number from `0.` on
+    // (`1.2.3-0.1.rc1.el8`).
+    let maybe_pre =
+        has_prerelease_word(version) || (purl_type == "rpm" && suffix.starts_with("0."));
+    if !maybe_pre && (r_number || REVISION_PURL_TYPES.contains(&purl_type.as_str())) {
+        &[Suffix::Revision]
+    } else {
+        BOTH
+    }
+}
+
 /// Check whether a component is actually affected by this CVE
 /// using NVD's CPE match configurations and version ranges.
+/// Where the readings of the version's suffix disagree, it is unconfirmed.
 fn affects_component(cve: &NvdCve, component: &Component) -> Applicability {
+    let mut results = suffix_readings(component)
+        .iter()
+        .map(|&suffix| affects_component_as(cve, component, suffix));
+    let first = results.next().unwrap_or(Applicability::Unconfirmed);
+    if results.all(|r| r == first) {
+        first
+    } else {
+        Applicability::Unconfirmed
+    }
+}
+
+fn affects_component_as(cve: &NvdCve, component: &Component, suffix: Suffix) -> Applicability {
     // No configurations: nothing to check the match against. Keep it rather
     // than drop it (no silent misses), but do not present it as confirmed.
     if cve.configurations.is_empty() {
         return Applicability::Unconfirmed;
     }
 
-    let component_version = match SemVer::parse(&component.version) {
+    let component_version = match SemVer::parse_as(&component.version, suffix) {
         Some(v) => v,
         None => {
             // Cannot parse component version - fall back to accepting the match
@@ -537,7 +596,8 @@ fn affects_component(cve: &NvdCve, component: &Component) -> Applicability {
                 };
 
                 // Check version range
-                let range = VersionRange::from_nvd(
+                let range = VersionRange::from_nvd_as(
+                    suffix,
                     cpe_match.version_start_including.as_deref(),
                     cpe_match.version_start_excluding.as_deref(),
                     cpe_match.version_end_including.as_deref(),
@@ -557,10 +617,10 @@ fn affects_component(cve: &NvdCve, component: &Component) -> Applicability {
                     if let Some(cpe_parts) = parse_cpe_parts(&cpe_match.criteria) {
                         if let Some(cpe_ver_str) = &cpe_parts.version {
                             // CPE has a specific version - only match if component version matches
-                            let cpe_ver =
-                                SemVer::parse(cpe_ver_str).filter(|_| !is_date_like(cpe_ver_str));
+                            let cpe_ver = SemVer::parse_as(cpe_ver_str, suffix)
+                                .filter(|_| !is_date_like(cpe_ver_str));
                             if let Some(cpe_ver) = cpe_ver {
-                                if component_version == cpe_ver {
+                                if cpe_ver.names(&component_version) {
                                     if confirmed == Applicability::Confirmed {
                                         return confirmed;
                                     }
@@ -822,13 +882,14 @@ fn extract_description(cve: &NvdCve) -> String {
 fn extract_version_info(cve: &NvdCve, component: &Component) -> (AffectedVersions, Option<String>) {
     let mut display_parts = Vec::new();
     let mut ranges = Vec::new();
-    let component_version = SemVer::parse(&component.version);
+    let readings = suffix_readings(component);
+    // One entry for each reading of the version's suffix.
     // Fix of the range that contains the component's version. NVD lists one
     // range per release line; the first one is not necessarily ours (3.0.8 was
     // told to upgrade to 1.0.2zq).
-    let mut fixed_version: Option<String> = None;
+    let mut fixed_versions: Vec<Option<String>> = vec![None; readings.len()];
     // Fixes of ranges that cannot be compared with the component's version.
-    let mut maybe_ours: Vec<String> = Vec::new();
+    let mut maybe_ours: Vec<Vec<String>> = vec![Vec::new(); readings.len()];
 
     for config in &cve.configurations {
         for node in &config.nodes {
@@ -872,21 +933,24 @@ fn extract_version_info(cve: &NvdCve, component: &Component) -> (AffectedVersion
                 if product != CpeMatch::Exact {
                     continue;
                 }
-                let range = VersionRange::from_nvd(
-                    cpe_match.version_start_including.as_deref(),
-                    cpe_match.version_start_excluding.as_deref(),
-                    cpe_match.version_end_including.as_deref(),
-                    Some(end_excl),
-                );
-                match component_version {
-                    Some(ref ver) if !range.unparsed => {
-                        if range.contains(ver) && fixed_version.is_none() {
-                            fixed_version = Some(end_excl.clone());
+                for (i, &suffix) in readings.iter().enumerate() {
+                    let range = VersionRange::from_nvd_as(
+                        suffix,
+                        cpe_match.version_start_including.as_deref(),
+                        cpe_match.version_start_excluding.as_deref(),
+                        cpe_match.version_end_including.as_deref(),
+                        Some(end_excl),
+                    );
+                    match SemVer::parse_as(&component.version, suffix) {
+                        Some(ref ver) if !range.unparsed => {
+                            if range.contains(ver) && fixed_versions[i].is_none() {
+                                fixed_versions[i] = Some(end_excl.clone());
+                            }
                         }
-                    }
-                    _ => {
-                        if !maybe_ours.contains(end_excl) {
-                            maybe_ours.push(end_excl.clone());
+                        _ => {
+                            if !maybe_ours[i].contains(end_excl) {
+                                maybe_ours[i].push(end_excl.clone());
+                            }
                         }
                     }
                 }
@@ -897,9 +961,15 @@ fn extract_version_info(cve: &NvdCve, component: &Component) -> (AffectedVersion
     // No comparable range contains the version: name a fix only when a single
     // range might be ours, never guess between release lines. A range we know
     // the version is outside of is never a candidate.
-    if fixed_version.is_none() && maybe_ours.len() == 1 {
-        fixed_version = maybe_ours.pop();
+    for (fixed, maybe) in fixed_versions.iter_mut().zip(&mut maybe_ours) {
+        if fixed.is_none() && maybe.len() == 1 {
+            *fixed = maybe.pop();
+        }
     }
+    // Likewise when the readings of the suffix lead to different fixes.
+    let mut fixes: Vec<String> = fixed_versions.into_iter().flatten().collect();
+    fixes.dedup();
+    let fixed_version = if fixes.len() == 1 { fixes.pop() } else { None };
 
     let affected = AffectedVersions {
         display: display_parts.join("; "),
@@ -1787,6 +1857,143 @@ mod tests {
             let got = [&from, &until, &pinned].map(|cve| affects_component(cve, &c));
             assert_eq!(got, want, "{v}");
         }
+    }
+
+    // `1.2.3-r0` was read as a pre-release of 1.2.3, so a CVE from 1.2.3 on, or
+    // for 1.2.3 only, was dropped, and one fixed in 1.2.3 was reported.
+    #[test]
+    fn test_package_revisions() {
+        use Applicability::{Confirmed, NotAffected, Unconfirmed};
+        const CPE: &str = "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*";
+        let from = openssl_cve(CPE, Some("1.2.3"), Some("1.3.0"));
+        let pinned = openssl_cve("cpe:2.3:a:openssl:openssl:1.2.3:*:*:*:*:*:*:*", None, None);
+        let fixed = openssl_cve(CPE, None, Some("1.2.3"));
+        let revision = [Confirmed, Confirmed, NotAffected];
+        let pre = [NotAffected, NotAffected, Confirmed];
+        for (v, purl, want) in [
+            ("1.2.3-r0", None, revision),
+            ("1.2.3-r0", Some("pkg:apk/alpine/openssl"), revision),
+            ("1.2.3-1", Some("pkg:deb/debian/openssl"), revision),
+            ("1.2.3-1+deb11u1", Some("pkg:deb/debian/openssl"), revision),
+            ("1.2.3-150.el8", Some("pkg:rpm/redhat/openssl"), revision),
+            // Pre-releases, by the word or by the ecosystem.
+            ("1.2.3-rc1", None, pre),
+            ("1.2.3-rc1-1", Some("pkg:deb/debian/openssl"), pre),
+            ("1.2.3-1", Some("pkg:npm/openssl"), pre),
+            // RPM packages of a pre-release, and words further back.
+            (
+                "1.2.3-0.1.rc1.el8",
+                Some("pkg:rpm/fedora/openssl"),
+                [Unconfirmed; 3],
+            ),
+            (
+                "1.2.3-0.3.20210101",
+                Some("pkg:rpm/fedora/openssl"),
+                [Unconfirmed; 3],
+            ),
+            (
+                "1.2.3.rc1-1",
+                Some("pkg:deb/debian/openssl"),
+                [Unconfirmed; 3],
+            ),
+            ("1.2.3-0.1", Some("pkg:deb/debian/openssl"), revision),
+            ("1.2.3-0ubuntu1", Some("pkg:deb/ubuntu/openssl"), revision),
+            // Language ecosystems where a suffix can be a later version.
+            ("1.2.3-1", Some("pkg:pypi/openssl"), [Unconfirmed; 3]),
+            ("1.2.3-p1", Some("pkg:composer/a/openssl"), [Unconfirmed; 3]),
+            ("1.2.3-60", Some("pkg:cran/openssl"), [Unconfirmed; 3]),
+            (
+                "1.2.3-x86_64-linux",
+                Some("pkg:gem/openssl"),
+                [Unconfirmed; 3],
+            ),
+            // Not known which: reported either way.
+            ("1.2.3-b132", None, [Unconfirmed; 3]),
+            ("1.2.3-1", None, [Unconfirmed; 3]),
+            ("1.2.3-1", Some("pkg:generic/openssl"), [Unconfirmed; 3]),
+            (
+                "1.2.3-5-gabc1234",
+                Some("pkg:github/openssl/openssl"),
+                [Unconfirmed; 3],
+            ),
+            // The readings agree away from the boundary.
+            ("1.2.4-1", None, [Confirmed, NotAffected, NotAffected]),
+            ("1.2.2-1", None, [NotAffected, NotAffected, Confirmed]),
+        ] {
+            let mut c = make_component("openssl", v, None);
+            c.purl = purl.map(str::to_string);
+            let got = [&from, &pinned, &fixed].map(|cve| affects_component(cve, &c));
+            assert_eq!(got, want, "{v} {purl:?}");
+        }
+    }
+
+    // Firmware versions with a build number on both sides.
+    #[test]
+    fn test_revision_on_the_boundary_is_compared() {
+        let cve = openssl_cve(
+            "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*",
+            None,
+            Some("6.2.3-25426"),
+        );
+        for (v, want) in [
+            ("6.2.3-25420", Applicability::Confirmed),
+            ("6.2.3-25426", Applicability::NotAffected),
+            ("6.2.3-30000", Applicability::NotAffected),
+            // The build number is missing in the SBOM.
+            ("6.2.3", Applicability::Unconfirmed),
+            ("6.2.4", Applicability::NotAffected),
+        ] {
+            let c = make_component("openssl", v, None);
+            assert_eq!(affects_component(&cve, &c), want, "{v}");
+        }
+        let c = make_component("openssl", "6.2.3-25420", None);
+        assert_eq!(
+            extract_version_info(&cve, &c).1.as_deref(),
+            Some("6.2.3-25426")
+        );
+    }
+
+    // A four-part version with the pre-release word before the `-`.
+    #[test]
+    fn test_prerelease_word_before_the_revision() {
+        let cve = openssl_cve(
+            "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*",
+            None,
+            Some("1.2.3.4"),
+        );
+        for (v, purl) in [
+            ("1.2.3.4~rc1-1", "pkg:deb/debian/openssl"),
+            ("1.2.3.4_rc1-r0", "pkg:apk/alpine/openssl"),
+        ] {
+            let mut c = make_component("openssl", v, None);
+            c.purl = Some(purl.to_string());
+            assert_eq!(
+                affects_component(&cve, &c),
+                Applicability::Unconfirmed,
+                "{v}"
+            );
+        }
+    }
+
+    // As a pre-release 1.2.3-1 is fixed in 1.2.3, as a revision in 1.3.0: no
+    // guess.
+    #[test]
+    fn test_no_fixed_version_when_the_readings_disagree() {
+        const CPE: &str = "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*";
+        let mut cve = openssl_cve(CPE, None, Some("1.2.3"));
+        let next = openssl_cve(CPE, Some("1.2.3"), Some("1.3.0"));
+        cve.configurations.extend(next.configurations);
+        let fix = |purl: Option<&str>| {
+            let mut c = make_component("openssl", "1.2.3-1", None);
+            c.purl = purl.map(str::to_string);
+            extract_version_info(&cve, &c).1
+        };
+        assert_eq!(fix(None), None);
+        assert_eq!(
+            fix(Some("pkg:deb/debian/openssl")).as_deref(),
+            Some("1.3.0")
+        );
+        assert_eq!(fix(Some("pkg:npm/openssl")).as_deref(), Some("1.2.3"));
     }
 
     const OPENSSL_BASE_RELEASES: &str = r#"{"totalResults":1,"vulnerabilities":[

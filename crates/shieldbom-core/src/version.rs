@@ -28,6 +28,83 @@ pub struct SemVer {
     /// Sorts after the bare version.
     pub letter: Option<String>,
     pub pre: Option<String>,
+    /// Package revision (`r0` in `1.2.3-r0`), a later build of the same
+    /// release. Only set by [`Suffix::Revision`] parsing.
+    pub revision: Option<String>,
+}
+
+/// How to read what follows the first `-` of a version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Suffix {
+    /// Always a pre-release, as in semver: `1.2.3-1 < 1.2.3`.
+    PreRelease,
+    /// A package revision, as in Alpine `1.2.3-r0` or Debian `1.2.3-1`:
+    /// `1.2.3 < 1.2.3-1`. Pre-release words (`rc1`, `beta`) stay pre-releases.
+    Revision,
+}
+
+/// Words that mark a pre-release. Single letters (`a1`, `b2`) are left out:
+/// they also start build numbers (`b132`) and commit hashes.
+const PRERELEASE_WORDS: [&str; 14] = [
+    "alpha",
+    "beta",
+    "rc",
+    "cr",
+    "pre",
+    "prerelease",
+    "preview",
+    "dev",
+    "devel",
+    "snapshot",
+    "milestone",
+    "canary",
+    "nightly",
+    "ea",
+];
+
+fn is_prerelease_word(word: &str) -> bool {
+    PRERELEASE_WORDS.contains(&word.to_ascii_lowercase().as_str())
+}
+
+/// True when a version suffix starts with a word that marks a pre-release.
+pub(crate) fn is_prerelease_suffix(suffix: &str) -> bool {
+    suffix
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .is_some_and(is_prerelease_word)
+}
+
+/// True when a pre-release word is anywhere in the version
+/// (`1.2.3-0.1.rc1.el8`, `1.2.3.4~rc1-1`).
+pub(crate) fn has_prerelease_word(version: &str) -> bool {
+    version
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .any(is_prerelease_word)
+}
+
+/// Compare package revisions, with runs of digits as numbers (`r9 < r10`,
+/// `1ubuntu2 < 1ubuntu10`).
+fn compare_revision(a: &str, b: &str) -> Ordering {
+    fn next_run(s: &str) -> (&str, &str) {
+        let digit = s.starts_with(|c: char| c.is_ascii_digit());
+        let end = s
+            .find(|c: char| c.is_ascii_digit() != digit)
+            .unwrap_or(s.len());
+        s.split_at(end)
+    }
+    let (mut a, mut b) = (a, b);
+    while !a.is_empty() && !b.is_empty() {
+        let ((x, rest_a), (y, rest_b)) = (next_run(a), next_run(b));
+        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(m), Ok(n)) => m.cmp(&n),
+            _ => x.cmp(y),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        (a, b) = (rest_a, rest_b);
+    }
+    a.len().cmp(&b.len())
 }
 
 /// Split a numeric version part with an optional OpenSSL-style letter
@@ -73,7 +150,13 @@ pub(crate) fn has_unread_fourth_part(version: &str) -> bool {
 impl SemVer {
     /// Parse a version string into a SemVer.
     /// Returns None if the string cannot be parsed at all.
+    /// A suffix is read as a pre-release; see [`SemVer::parse_as`].
     pub fn parse(input: &str) -> Option<Self> {
+        Self::parse_as(input, Suffix::PreRelease)
+    }
+
+    /// Parse a version string, reading its suffix as `suffix` says.
+    pub fn parse_as(input: &str, suffix: Suffix) -> Option<Self> {
         let input = input.trim().trim_start_matches('v').trim_start_matches('V');
 
         if input.is_empty() {
@@ -122,6 +205,11 @@ impl SemVer {
         // matches every CVE of the product. See `has_unread_fourth_part`.
         let fourth = parts.get(3).and_then(|p| leading_number(p)).unwrap_or(0);
 
+        let (pre, revision) = match (pre, suffix) {
+            (Some(s), Suffix::Revision) if !is_prerelease_suffix(&s) => (None, Some(s)),
+            (pre, _) => (pre, None),
+        };
+
         Some(SemVer {
             major: nums[0],
             minor: nums[1],
@@ -129,6 +217,7 @@ impl SemVer {
             fourth,
             letter,
             pre,
+            revision,
         })
     }
 
@@ -141,6 +230,21 @@ impl SemVer {
             && base.letter.is_none()
             && base.pre.is_none()
             && self.same_three_parts(base)
+    }
+
+    /// The version to compare with `bound`. A bound without a revision
+    /// (`<=1.2.3`) speaks of the release, so `1.2.3-r0` counts as `1.2.3`.
+    fn against(&self, bound: &SemVer) -> SemVer {
+        let mut v = self.clone();
+        if bound.revision.is_none() {
+            v.revision = None;
+        }
+        v
+    }
+
+    /// True when `version` is this release, or a package revision of it.
+    pub fn names(&self, version: &SemVer) -> bool {
+        *self == version.against(self)
     }
 
     fn same_three_parts(&self, other: &SemVer) -> bool {
@@ -170,6 +274,9 @@ impl fmt::Display for SemVer {
         }
         if let Some(pre) = &self.pre {
             write!(f, "-{}", pre)?;
+        }
+        if let Some(revision) = &self.revision {
+            write!(f, "-{}", revision)?;
         }
         Ok(())
     }
@@ -203,12 +310,17 @@ impl Ord for SemVer {
 
         // Pre-release versions have lower precedence than release versions.
         // 1.0.0-alpha < 1.0.0
-        match (&self.pre, &other.pre) {
+        let ord = match (&self.pre, &other.pre) {
             (None, None) => Ordering::Equal,
             (Some(_), None) => Ordering::Less,
             (None, Some(_)) => Ordering::Greater,
             (Some(a), Some(b)) => compare_pre_release(a, b),
-        }
+        };
+        // A package revision comes after the bare release.
+        ord.then_with(|| match (&self.revision, &other.revision) {
+            (Some(a), Some(b)) => compare_revision(a, b),
+            (a, b) => a.is_some().cmp(&b.is_some()),
+        })
     }
 }
 
@@ -265,12 +377,30 @@ impl VersionRange {
         end_including: Option<&str>,
         end_excluding: Option<&str>,
     ) -> Self {
+        Self::from_nvd_as(
+            Suffix::PreRelease,
+            start_including,
+            start_excluding,
+            end_including,
+            end_excluding,
+        )
+    }
+
+    /// [`VersionRange::from_nvd`], reading suffixes of the boundaries the same
+    /// way as those of the version to compare.
+    pub fn from_nvd_as(
+        suffix: Suffix,
+        start_including: Option<&str>,
+        start_excluding: Option<&str>,
+        end_including: Option<&str>,
+        end_excluding: Option<&str>,
+    ) -> Self {
         let mut unparsed = false;
         let mut parse = |s: Option<&str>| {
             let s = s?;
             // A date ("2023-11-16") would parse as 2023.0.0 with a pre-release
             // tag and be compared as a version; treat it as not comparable.
-            let v = SemVer::parse(s).filter(|_| !is_date_like(s));
+            let v = SemVer::parse_as(s, suffix).filter(|_| !is_date_like(s));
             if v.is_none() {
                 unparsed = true;
             }
@@ -298,24 +428,24 @@ impl VersionRange {
         }
         // Check lower bound
         if let Some(ref start) = self.start_including {
-            if version < start {
+            if version.against(start) < *start {
                 return false;
             }
         }
         if let Some(ref start) = self.start_excluding {
-            if version <= start {
+            if version.against(start) <= *start {
                 return false;
             }
         }
 
         // Check upper bound
         if let Some(ref end) = self.end_including {
-            if version > end {
+            if version.against(end) > *end {
                 return false;
             }
         }
         if let Some(ref end) = self.end_excluding {
-            if version >= end {
+            if version.against(end) >= *end {
                 return false;
             }
         }
@@ -892,6 +1022,40 @@ mod tests {
         assert!(!r.ends_at_base_of(&p("5.2.4.2")));
         let r = VersionRange::from_nvd(Some("5.x"), None, Some("5.2.4"), None);
         assert!(!r.ends_at_base_of(&p("5.2.4.2")));
+    }
+
+    // -- Package revisions --
+
+    #[test]
+    fn test_revision_suffix() {
+        let r = |s| SemVer::parse_as(s, Suffix::Revision).unwrap();
+        assert!(r("1.2.3") < r("1.2.3-r0"));
+        assert!(r("1.2.3-r9") < r("1.2.3-r10"));
+        assert!(r("1.2.3-1ubuntu2") < r("1.2.3-1ubuntu10"));
+        assert!(r("1.2.3-99") < r("1.2.4"));
+        assert!(r("1.2.3-rc1") < r("1.2.3"));
+        assert!(r("1.2.3-beta.2") < r("1.2.3"));
+        assert_eq!(r("1.2.3-r0").to_string(), "1.2.3-r0");
+        // The default reading is unchanged.
+        assert!(SemVer::parse("1.2.3-1").unwrap() < SemVer::parse("1.2.3").unwrap());
+        // A bare release names its revisions; a revision only itself.
+        assert!(r("1.2.3").names(&r("1.2.3-r0")));
+        assert!(!r("1.2.3-r1").names(&r("1.2.3-r0")));
+        assert!(!r("1.2.3").names(&r("1.2.3-rc1")));
+    }
+
+    #[test]
+    fn test_range_with_package_revision() {
+        let r = |s| SemVer::parse_as(s, Suffix::Revision).unwrap();
+        let range = |a, b, c, d| VersionRange::from_nvd_as(Suffix::Revision, a, b, c, d);
+        let v = r("1.2.3-r0");
+        assert!(range(Some("1.2.3"), None, None, None).contains(&v));
+        assert!(!range(None, Some("1.2.3"), None, None).contains(&v));
+        assert!(range(None, None, Some("1.2.3"), None).contains(&v));
+        assert!(!range(None, None, None, Some("1.2.3")).contains(&v));
+        // A boundary that has a revision itself.
+        assert!(range(None, None, None, Some("1.2.3-r2")).contains(&r("1.2.3-r1")));
+        assert!(!range(None, None, None, Some("1.2.3-r2")).contains(&r("1.2.3-r10")));
     }
 
     #[test]
