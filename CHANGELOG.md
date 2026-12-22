@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+If you ran an online scan with 0.3.9 or earlier, re-run it with this release or later and
+regenerate any CRA report if the SBOM has components with four-part versions (such as Rails
+`5.2.4.2`), or components whose releases use them (Rails `5.2.4` is affected too). This
+applies to every component looked up in NVD: all of them with `--nvd`, and without it those
+that have no PURL, a PURL that OSV.dev does not cover (`pkg:generic`, `pkg:github`, `pkg:apk`
+and others), or a `pkg:deb` PURL without an `upstream` qualifier.
+
+### Fixed
+- NVD lookups now compare the fourth number of a version (`1.2.3.4`). It was ignored, so
+  `5.2.4`, `5.2.4.2` and `5.2.4.3` were treated as the same version. A CVE fixed in Rails
+  5.2.4.3 was not reported on 5.2.4 or 5.2.4.2, with no warning in the scan result, and a CVE
+  that ends at `1.2.3.5` was reported on `1.2.3.9`. Thanks to @Pierre-Gronau-ndaal for
+  reporting this in [#3](https://github.com/kazu11max17/shieldbom/pull/3); the fix itself was
+  written here from the bug description.
+
+### Changed
+- When NVD names only the three-part release (`5.2.4`, or "up to and including 5.2.4"), a
+  component at `5.2.4.2` is now reported as unconfirmed, since NVD does not say whether
+  5.2.4.x is included. Both were confirmed before, so for a CVE in the CISA KEV catalogue
+  the CRA report now issues `REVIEW` instead of `FAIL`.
+- A component at `1.2.3` no longer matches a CVE that NVD lists only for `1.2.3.4`, or only
+  from a later fourth number on (`>=1.2.3.1`). If your SBOM leaves out the fourth number, add
+  it.
+- A fourth part that is not a number (`5.2.4.Final`) cannot be ordered against `5.2.4.3`, so
+  such a match is now unconfirmed. Offline scans are not changed.
+
 ## [0.3.9] - 2026-12-21
 
 ### Changed

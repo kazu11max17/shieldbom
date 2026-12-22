@@ -13,6 +13,8 @@ use std::fmt;
 /// - `1.2.3-rc1`
 /// - `1.2` (treated as `1.2.0`)
 /// - `1` (treated as `1.0.0`)
+/// - `1.2.3.4` (`1.2.3` is `1.2.3.0`; a fourth part that does not
+///   start with a digit, such as `Final` in `4.1.100.Final`, is read as 0)
 /// - `1.0.1g`, `1.0.2zh` (OpenSSL-style letter releases: `1.0.1 < 1.0.1a <
 ///   1.0.1z < 1.0.1za < 1.0.2`)
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -20,6 +22,8 @@ pub struct SemVer {
     pub major: u64,
     pub minor: u64,
     pub patch: u64,
+    /// Fourth numeric part (`2` in `5.2.4.2`), 0 when there is none.
+    pub fourth: u64,
     /// Letter release suffix on the last numeric part (`g` in `1.0.1g`).
     /// Sorts after the bare version.
     pub letter: Option<String>,
@@ -47,6 +51,23 @@ fn parse_numeric_part(s: &str) -> Option<(u64, Option<String>)> {
         return Some((num, Some(rest.to_string())));
     }
     None
+}
+
+/// The number a string starts with (`2` in `2`, `2p1` and `2+dfsg`).
+fn leading_number(s: &str) -> Option<u64> {
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    s[..end].parse().ok()
+}
+
+/// True when the version has a fourth part that gives no number
+/// (`5.2.4.Final`, `5.2.4.rc1`). [`SemVer::parse`] reads it as 0, so its order
+/// relative to `5.2.4.1` is not known.
+pub(crate) fn has_unread_fourth_part(version: &str) -> bool {
+    version
+        .split('-')
+        .next()
+        .and_then(|v| v.split('.').nth(3))
+        .is_some_and(|p| leading_number(p).is_none())
 }
 
 impl SemVer {
@@ -81,8 +102,7 @@ impl SemVer {
 
         // A letter release is only accepted on the last part ("1.0.1g"),
         // not in the middle ("1.0a.1").
-        // With a fourth part ("1.2.3.4", which is otherwise ignored), no
-        // letter is accepted at all.
+        // With a fourth part ("1.2.3.4"), no letter is accepted at all.
         let last = if parts.len() > 3 {
             usize::MAX
         } else {
@@ -98,14 +118,39 @@ impl SemVer {
             nums[i] = n;
             letter = l;
         }
+        // Never reject a fourth part: a component version that does not parse
+        // matches every CVE of the product. See `has_unread_fourth_part`.
+        let fourth = parts.get(3).and_then(|p| leading_number(p)).unwrap_or(0);
 
         Some(SemVer {
             major: nums[0],
             minor: nums[1],
             patch: nums[2],
+            fourth,
             letter,
             pre,
         })
+    }
+
+    /// True when `self` is `base` plus a fourth part (`5.2.4.2` of `5.2.4`).
+    /// A package revision on `self` (`5.2.4.2-r0`, read as `pre`) does not
+    /// matter.
+    pub fn is_fourth_part_of(&self, base: &SemVer) -> bool {
+        self.fourth > 0
+            && base.fourth == 0
+            && base.letter.is_none()
+            && base.pre.is_none()
+            && self.same_three_parts(base)
+    }
+
+    fn same_three_parts(&self, other: &SemVer) -> bool {
+        (self.major, self.minor, self.patch) == (other.major, other.minor, other.patch)
+    }
+
+    /// True when `self` has a fourth part and `other` is of the same
+    /// three-part release (`5.2.4.3` and `5.2.4`).
+    pub fn splits_release_of(&self, other: &SemVer) -> bool {
+        self.fourth > 0 && self.same_three_parts(other)
     }
 
     /// Returns true if this is a pre-release version.
@@ -117,6 +162,9 @@ impl SemVer {
 impl fmt::Display for SemVer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
+        if self.fourth > 0 {
+            write!(f, ".{}", self.fourth)?;
+        }
         if let Some(letter) = &self.letter {
             write!(f, "{}", letter)?;
         }
@@ -138,6 +186,10 @@ impl Ord for SemVer {
             ord => return ord,
         }
         match self.patch.cmp(&other.patch) {
+            Ordering::Equal => {}
+            ord => return ord,
+        }
+        match self.fourth.cmp(&other.fourth) {
             Ordering::Equal => {}
             ord => return ord,
         }
@@ -269,6 +321,35 @@ impl VersionRange {
         }
 
         true
+    }
+
+    /// True when the range ends at the three-part release the version is built
+    /// on (`<=5.2.4` for `5.2.4.2`) and the version is only outside it by its
+    /// fourth part. NVD may mean 5.2.4 alone or all of 5.2.4.x, so the version
+    /// is not "not affected".
+    pub fn ends_at_base_of(&self, version: &SemVer) -> bool {
+        self.end_including
+            .as_ref()
+            .is_some_and(|end| version.is_fourth_part_of(end))
+            && Self {
+                end_including: None,
+                ..self.clone()
+            }
+            .contains(version)
+    }
+
+    /// True when a boundary is a four-part version of the same three-part
+    /// release as `version` (`<5.2.4.3` for `5.2.4.Final`).
+    pub fn splits_release_of(&self, version: &SemVer) -> bool {
+        [
+            &self.start_including,
+            &self.start_excluding,
+            &self.end_including,
+            &self.end_excluding,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|bound| bound.splits_release_of(version))
     }
 
     /// Returns true if this range has no bounds at all (matches everything).
@@ -739,6 +820,78 @@ mod tests {
             assert!(!r.is_unbounded());
             assert!(!r.contains(&SemVer::parse("3.0.8").unwrap()));
         }
+    }
+
+    // -- Four-part versions --
+
+    #[test]
+    fn test_parse_and_order_four_parts() {
+        let p = |s| SemVer::parse(s).unwrap();
+        assert_eq!(p("5.2.4.2").fourth, 2);
+        assert_eq!(p("5.2.4"), p("5.2.4.0"));
+        assert!(p("5.2.4") < p("5.2.4.2"));
+        assert!(p("5.2.4.2") < p("5.2.4.3"));
+        assert!(p("5.2.4.9") < p("5.2.4.10"));
+        assert!(p("5.2.4.10") < p("5.2.5"));
+        assert!(p("5.2.4.2-rc1") < p("5.2.4.2"));
+        assert_eq!(p("5.2.4.2").to_string(), "5.2.4.2");
+        assert_eq!(p("5.2.4").to_string(), "5.2.4");
+        assert!(SemVer::parse("1.2.3.4.5").is_none());
+    }
+
+    #[test]
+    fn test_fourth_part_not_a_number() {
+        let p = |s| SemVer::parse(s).unwrap();
+        assert_eq!(p("5.2.4.2+dfsg").fourth, 2);
+        assert_eq!(p("5.2.4.2p1").fourth, 2);
+        for v in ["4.1.100.Final", "1.2.3.rc1", "9.4.41.v20210516-r0"] {
+            assert!(has_unread_fourth_part(v), "{v}");
+        }
+        for v in ["5.2.4", "5.2.4.2", "5.2.4.2+dfsg", "5.2.4-a.b.c", "1.2"] {
+            assert!(!has_unread_fourth_part(v), "{v}");
+        }
+        assert_eq!(p("4.1.100.Final"), p("4.1.100"));
+        assert_eq!(p("9.4.41.v20210516"), p("9.4.41"));
+        assert_eq!(p("1.2.3.99999999999999999999999"), p("1.2.3"));
+    }
+
+    #[test]
+    fn test_range_four_part_bounds() {
+        let p = |s| SemVer::parse(s).unwrap();
+        let r = VersionRange::from_nvd(Some("5.0.0"), None, None, Some("5.2.4.3"));
+        assert!(r.contains(&p("5.2.4")));
+        assert!(r.contains(&p("5.2.4.2")));
+        assert!(!r.contains(&p("5.2.4.3")));
+        assert!(!r.contains(&p("5.2.5")));
+
+        let r = VersionRange::from_nvd(None, None, Some("1.2.3.5"), None);
+        assert!(r.contains(&p("1.2.3.5")));
+        assert!(!r.contains(&p("1.2.3.9")));
+        assert!(!r.ends_at_base_of(&p("1.2.3.9")));
+
+        let r = VersionRange::from_nvd(None, Some("5.2.4"), None, None);
+        assert!(!r.contains(&p("5.2.4")));
+        assert!(r.contains(&p("5.2.4.2")));
+
+        let r = VersionRange::from_nvd(None, Some("1.2.3.4"), None, None);
+        assert!(!r.contains(&p("1.2.3.4")));
+        assert!(r.contains(&p("1.2.3.5")));
+    }
+
+    #[test]
+    fn test_range_ends_at_base_of_four_part_version() {
+        let p = |s| SemVer::parse(s).unwrap();
+        let r = VersionRange::from_nvd(Some("5.0.0"), None, Some("5.2.4"), None);
+        assert!(!r.contains(&p("5.2.4.2")));
+        assert!(r.ends_at_base_of(&p("5.2.4.2")));
+        assert!(r.ends_at_base_of(&p("5.2.4.2-r0")));
+        assert!(!r.ends_at_base_of(&p("5.2.4")));
+        assert!(!r.ends_at_base_of(&p("5.2.5.1")));
+        // The other bounds still count.
+        let r = VersionRange::from_nvd(Some("5.2.4.3"), None, Some("5.2.4"), None);
+        assert!(!r.ends_at_base_of(&p("5.2.4.2")));
+        let r = VersionRange::from_nvd(Some("5.x"), None, Some("5.2.4"), None);
+        assert!(!r.ends_at_base_of(&p("5.2.4.2")));
     }
 
     #[test]

@@ -9,7 +9,8 @@ use crate::models::{
     AffectedVersions, Component, ScanGap, Severity, VersionRangeInfo, VulnMatch, VulnSource,
 };
 use crate::version::{
-    fuzzy_vendor_match, is_date_like, parse_cpe_parts, SemVer, VersionRange, NVD_NAME_SUFFIXES,
+    fuzzy_vendor_match, has_unread_fourth_part, is_date_like, parse_cpe_parts, SemVer,
+    VersionRange, NVD_NAME_SUFFIXES,
 };
 
 const NVD_API_URL: &str = "https://services.nvd.nist.gov/rest/json/cves/2.0";
@@ -508,6 +509,8 @@ fn affects_component(cve: &NvdCve, component: &Component) -> Applicability {
         }
     };
 
+    let fourth_unread = has_unread_fourth_part(&component.version);
+
     // A matching CPE entry whose version could not be compared, or whose
     // product only loosely matches the component name. If nothing else
     // confirms the match, report it as unconfirmed instead of dropping it.
@@ -545,6 +548,9 @@ fn affects_component(cve: &NvdCve, component: &Component) -> Applicability {
                     // Do not drop the boundary: that widens the range (v0.3.2
                     // put Heartbleed, `<1.0.1g`, on OpenSSL 3.0.8).
                     not_comparable = true;
+                } else if fourth_unread && range.splits_release_of(&component_version) {
+                    // 5.2.4.Final and `<5.2.4.3`: the order is not known.
+                    not_comparable = true;
                 } else if range.is_unbounded() {
                     // No version range specified in the match criteria.
                     // Check if the CPE itself has a specific version.
@@ -563,7 +569,10 @@ fn affects_component(cve: &NvdCve, component: &Component) -> Applicability {
                                     &component_version,
                                     &cpe_ver,
                                     &cpe_match.criteria,
-                                ) {
+                                ) || component_version.is_fourth_part_of(&cpe_ver)
+                                    || (fourth_unread
+                                        && cpe_ver.splits_release_of(&component_version))
+                                {
                                     not_comparable = true;
                                 }
                             } else if cpe_ver_str != "-" {
@@ -582,6 +591,8 @@ fn affects_component(cve: &NvdCve, component: &Component) -> Applicability {
                     if confirmed == Applicability::Confirmed {
                         return confirmed;
                     }
+                    not_comparable = true;
+                } else if range.ends_at_base_of(&component_version) {
                     not_comparable = true;
                 }
             }
@@ -607,6 +618,7 @@ fn is_letter_release_of(component: &SemVer, cpe_ver: &SemVer, criteria: &str) ->
         && cpe_ver.pre.is_none()
         && (component.major, component.minor, component.patch)
             == (cpe_ver.major, cpe_ver.minor, cpe_ver.patch)
+        && cpe_ver.fourth == 0
 }
 
 /// How a CPE match criterion relates to a component.
@@ -1676,6 +1688,105 @@ mod tests {
             affects_component(&pinned, &zlib),
             Applicability::Unconfirmed
         );
+    }
+
+    // The fourth part of a version was ignored: 5.2.4.2 was read as 5.2.4, the
+    // same as a 5.2.4.3 boundary, and the CVE was dropped without a warning.
+    #[test]
+    fn test_four_part_versions_are_compared() {
+        let rails = |v: &str| {
+            make_component(
+                "rails",
+                v,
+                Some(&format!("cpe:2.3:a:rubyonrails:rails:{v}:*:*:*:*:*:*:*")),
+            )
+        };
+        const RAILS: &str = "cpe:2.3:a:rubyonrails:rails:*:*:*:*:*:*:*:*";
+        let cve = openssl_cve(RAILS, None, Some("5.2.4.3"));
+        for v in ["5.2.4", "5.2.4.2"] {
+            assert_eq!(
+                affects_component(&cve, &rails(v)),
+                Applicability::Confirmed,
+                "{v}"
+            );
+            assert_eq!(
+                extract_version_info(&cve, &rails(v)).1.as_deref(),
+                Some("5.2.4.3")
+            );
+        }
+        for v in ["5.2.4.3", "5.2.4.10", "5.2.5"] {
+            assert_eq!(
+                affects_component(&cve, &rails(v)),
+                Applicability::NotAffected,
+                "{v}"
+            );
+        }
+    }
+
+    // `<=5.2.4`, or 5.2.4 in the CPE itself, may stand for 5.2.4 alone or for
+    // all of 5.2.4.x: unconfirmed on 5.2.4.2, not dropped.
+    #[test]
+    fn test_four_part_version_of_a_listed_release_is_unconfirmed() {
+        let mut upto = openssl_cve(
+            "cpe:2.3:a:rubyonrails:rails:*:*:*:*:*:*:*:*",
+            Some("5.0.0"),
+            None,
+        );
+        upto.configurations[0].nodes[0].cpe_match[0].version_end_including =
+            Some("5.2.4".to_string());
+        let pinned = openssl_cve(
+            "cpe:2.3:a:rubyonrails:rails:5.2.4:*:*:*:*:*:*:*",
+            None,
+            None,
+        );
+        for cve in [upto, pinned] {
+            for (v, want) in [
+                ("5.2.4", Applicability::Confirmed),
+                ("5.2.4.2", Applicability::Unconfirmed),
+                // Alpine and Debian package revisions.
+                ("5.2.4.2-r0", Applicability::Unconfirmed),
+                ("5.2.4.2-1", Applicability::Unconfirmed),
+                ("5.2.5.1", Applicability::NotAffected),
+            ] {
+                assert_eq!(
+                    affects_component(&cve, &make_component("rails", v, None)),
+                    want,
+                    "{v}"
+                );
+            }
+        }
+    }
+
+    // A fourth part with a suffix is compared by its number; one without a
+    // number is unconfirmed where NVD names a fourth part of the same release.
+    #[test]
+    fn test_fourth_part_with_a_suffix() {
+        const RAILS: &str = "cpe:2.3:a:rubyonrails:rails:*:*:*:*:*:*:*:*";
+        let from = openssl_cve(RAILS, Some("5.2.4.1"), Some("5.3"));
+        let until = openssl_cve(RAILS, None, Some("5.2.4.3"));
+        let pinned = openssl_cve(
+            "cpe:2.3:a:rubyonrails:rails:5.2.4.2:*:*:*:*:*:*:*",
+            None,
+            None,
+        );
+        use Applicability::{Confirmed, NotAffected, Unconfirmed};
+        for (v, want) in [
+            ("5.2.4.2+dfsg", [Confirmed, Confirmed, Confirmed]),
+            ("5.2.4.2p1", [Confirmed, Confirmed, Confirmed]),
+            ("5.2.4.3+dfsg", [Confirmed, NotAffected, NotAffected]),
+            ("5.2.4.Final", [Unconfirmed, Unconfirmed, Unconfirmed]),
+            // Does not fit in a u64.
+            (
+                "5.2.4.99999999999999999999999",
+                [Unconfirmed, Unconfirmed, Unconfirmed],
+            ),
+            ("5.2.3.Final", [NotAffected, Confirmed, NotAffected]),
+            ("5.2.5.Final", [Confirmed, NotAffected, NotAffected]),
+        ] {
+            let c = make_component("rails", v, None);
+            let got = [&from, &until, &pinned].map(|cve| affects_component(cve, &c));
+            assert_eq!(got, want, "{v}");
+        }
     }
 
     const OPENSSL_BASE_RELEASES: &str = r#"{"totalResults":1,"vulnerabilities":[
