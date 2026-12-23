@@ -16,6 +16,9 @@ jobs:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
+      # One target must not hold back the others: macOS runners are sometimes
+      # not available for a long time.
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
@@ -34,6 +37,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Do not leave the write token in the git config, where build scripts
+          # can read it.
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -68,25 +75,22 @@ jobs:
         run: |
           Compress-Archive -Path "target/${{ matrix.target }}/release/shieldbom.exe" -DestinationPath "shieldbom-${{ github.ref_name }}-${{ matrix.target }}.zip"
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: shieldbom-${{ matrix.target }}
-          path: shieldbom-${{ github.ref_name }}-${{ matrix.target }}.*
-
-  release:
-    name: Create Release
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          merge-multiple: true
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: artifacts/*
+      # The first target to finish creates the release and the others add to it.
+      # When two try at once, the second create fails and finds the release.
+      # If a file is missing, use "Re-run failed jobs": "Re-run all jobs" would
+      # replace the published files with new builds.
+      - name: Upload to the GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          FILE: shieldbom-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive }}
+        run: |
+          gh release create "$TAG" --verify-tag --generate-notes \
+            || gh release view "$TAG" --json url
+          for wait in 10 30 0; do
+            gh release upload "$TAG" "$FILE" --clobber && exit 0
+            sleep "$wait"
+          done
+          exit 1
