@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.10] - 2026-12-24
+
 If you ran an online scan with 0.3.9 or earlier, re-run it with this release or later and
 regenerate any CRA report. The changes mostly concern components with a four-part version
 (such as Rails `5.2.4.2`) or a suffix after a `-` (such as the package revisions `1.36.1-r0`
