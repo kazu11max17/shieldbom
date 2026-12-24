@@ -553,6 +553,11 @@ pub fn fuzzy_vendor_match(cpe_vendor: &str, component_name: &str) -> bool {
     let cpe_v = normalize_vendor(cpe_vendor);
     let comp_n = normalize_vendor(component_name);
 
+    // Every name starts with an empty one.
+    if cpe_v.is_empty() || comp_n.is_empty() {
+        return false;
+    }
+
     // Exact match after normalization
     if cpe_v == comp_n {
         return true;
@@ -583,35 +588,114 @@ fn normalize_vendor(name: &str) -> String {
     name.to_lowercase().replace(['-', ' '], "_")
 }
 
-/// Extract vendor and product from a CPE 2.3 URI string.
+/// Rewrite a CPE 2.2 URI (`cpe:/a:openssl:openssl:3.0.7`) as a CPE 2.3
+/// formatted string. `None` if it is not a CPE 2.2 URI or cannot be read.
+///
+/// NISTIR 7695: `cpe:/part:vendor:product:version:update:edition:language`.
+/// Characters are percent-encoded, `%01` and `%02` are the wildcards `?` and
+/// `*`, and the edition can hold the fields that CPE 2.3 added
+/// (`~edition~sw_edition~target_sw~target_hw~other`).
+pub(crate) fn cpe22_to_23(uri: &str) -> Option<String> {
+    let fields: Vec<&str> = uri.strip_prefix("cpe:/")?.split(':').collect();
+    if fields.len() > 7 {
+        return None;
+    }
+    let part = fields[0].to_ascii_lowercase();
+    if !matches!(part.as_str(), "a" | "o" | "h") {
+        return None;
+    }
+    let raw = |i: usize| fields.get(i).copied().unwrap_or("");
+    // `1:3.0.7` is an epoch that is not encoded (`1%3a3.0.7`), not version 1
+    // with the update 3.0.7. Looking up version 1 would miss CVEs silently.
+    if !raw(3).is_empty()
+        && raw(3).bytes().all(|b| b.is_ascii_digit())
+        && raw(4).starts_with(|c: char| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let field = |i: usize| cpe22_value(raw(i));
+    let (vendor, product) = (field(1)?, field(2)?);
+    if vendor == "*" || product == "*" {
+        return None;
+    }
+    let edition = raw(5);
+    let [edition, sw_edition, target_sw, target_hw, other] = match edition.strip_prefix('~') {
+        Some(packed) => <[&str; 5]>::try_from(packed.split('~').collect::<Vec<_>>()).ok()?,
+        None => [edition, "", "", "", ""],
+    };
+    let values = [
+        part,
+        vendor,
+        product,
+        field(3)?,
+        field(4)?,
+        cpe22_value(edition)?,
+        field(6)?,
+        cpe22_value(sw_edition)?,
+        cpe22_value(target_sw)?,
+        cpe22_value(target_hw)?,
+        cpe22_value(other)?,
+    ];
+    Some(format!("cpe:2.3:{}", values.join(":")))
+}
+
+/// One field of a CPE 2.2 URI as a field of a CPE 2.3 formatted string.
+fn cpe22_value(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw == "*" {
+        return Some("*".to_string());
+    }
+    let mut out = String::new();
+    let mut bytes = raw.bytes();
+    while let Some(b) = bytes.next() {
+        let c = if b == b'%' {
+            let hex = |b: u8| (b as char).to_digit(16);
+            let code = hex(bytes.next()?)? * 16 + hex(bytes.next()?)?;
+            match code {
+                1 => {
+                    out.push('?');
+                    continue;
+                }
+                2 => {
+                    out.push('*');
+                    continue;
+                }
+                _ => char::from_u32(code)?,
+            }
+        } else {
+            b as char
+        };
+        // Wildcards are written `%01` and `%02`, and `\\` is CPE 2.3 syntax: a
+        // literal one would be a version that NVD does not have.
+        if !c.is_ascii_graphic() || (b != b'%' && matches!(c, '*' | '?' | '\\')) {
+            return None;
+        }
+        if !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+            out.push('\\');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    Some(out)
+}
+
+/// Extract vendor, product and version from a CPE 2.3 formatted string or a
+/// CPE 2.2 URI.
 ///
 /// CPE 2.3 format: cpe:2.3:part:vendor:product:version:update:edition:language:...
 /// Example: cpe:2.3:a:openssl_project:openssl:1.1.1:*:*:*:*:*:*:*
 pub fn parse_cpe_parts(cpe: &str) -> Option<CpeParts> {
+    if let Some(cpe) = cpe22_to_23(cpe) {
+        return parse_cpe_parts(&cpe);
+    }
     let parts: Vec<&str> = cpe.split(':').collect();
     if parts.len() < 6 {
         return None;
     }
 
-    // CPE 2.3 format: cpe:2.3:part:vendor:product:version:...
-    // CPE 2.2 format: cpe:/part:vendor:product:version:...
-    let (vendor, product, version) = if parts[1] == "2.3" {
-        (
-            parts.get(3).copied().unwrap_or("*"),
-            parts.get(4).copied().unwrap_or("*"),
-            parts.get(5).copied().unwrap_or("*"),
-        )
-    } else if parts[0] == "cpe" && parts[1].starts_with('/') {
-        // CPE 2.2: cpe:/a:vendor:product:version
-        let part1 = parts[1].trim_start_matches('/');
-        (
-            part1.get(2..).unwrap_or("*"),
-            parts.get(2).copied().unwrap_or("*"),
-            parts.get(3).copied().unwrap_or("*"),
-        )
-    } else {
+    // cpe:2.3:part:vendor:product:version:...
+    if parts[1] != "2.3" {
         return None;
-    };
+    }
+    let (vendor, product, version) = (parts[3], parts[4], parts[5]);
 
     Some(CpeParts {
         vendor: vendor.to_string(),
@@ -888,6 +972,77 @@ mod tests {
     #[test]
     fn test_parse_cpe_invalid() {
         assert!(parse_cpe_parts("not-a-cpe").is_none());
+    }
+
+    #[test]
+    fn test_cpe22_to_23() {
+        for (uri, want) in [
+            (
+                "cpe:/a:openssl:openssl:3.0.7",
+                Some("cpe:2.3:a:openssl:openssl:3.0.7:*:*:*:*:*:*:*"),
+            ),
+            (
+                "cpe:/o:linux:linux_kernel:5.14.0:rc1",
+                Some("cpe:2.3:o:linux:linux_kernel:5.14.0:rc1:*:*:*:*:*:*"),
+            ),
+            (
+                "cpe:/a:denx:u-boot:2023.07",
+                Some("cpe:2.3:a:denx:u-boot:2023.07:*:*:*:*:*:*:*"),
+            ),
+            (
+                "cpe:/a:OpenSSL:OpenSSL:1%3a3.0.7-5.el9",
+                Some("cpe:2.3:a:openssl:openssl:1\\:3.0.7-5.el9:*:*:*:*:*:*:*"),
+            ),
+            (
+                "cpe:/a:gnu:libstdc%2b%2b:1.2.13%2Bdfsg",
+                Some("cpe:2.3:a:gnu:libstdc\\+\\+:1.2.13\\+dfsg:*:*:*:*:*:*:*"),
+            ),
+            (
+                "cpe:/a:hp:insight:7.4.0.1570:-:~~online~win2003~x64~",
+                Some("cpe:2.3:a:hp:insight:7.4.0.1570:-:*:*:online:win2003:x64:*"),
+            ),
+            (
+                "cpe:/a:v:p:8.%02:sp%01:pro:en",
+                Some("cpe:2.3:a:v:p:8.*:sp?:pro:en:*:*:*:*"),
+            ),
+            ("cpe:/a:v:p", Some("cpe:2.3:a:v:p:*:*:*:*:*:*:*:*")),
+            // Not a CPE 2.2 URI, or not readable.
+            ("cpe:2.3:a:openssl:openssl:3.0.7:*:*:*:*:*:*:*", None),
+            ("", None),
+            ("cpe:/", None),
+            ("cpe:/a", None),
+            ("cpe:/a:v", None),
+            ("cpe:/a::p:1", None),
+            ("cpe:/x:v:p:1", None),
+            ("cpe:/a:v:p:1%", None),
+            ("cpe:/a:v:p:1%zz", None),
+            ("cpe:/a:v:p:1%00", None),
+            ("cpe:/a:v:p:1%e3%81%82", None),
+            ("cpe:/a:v:p:\u{3042}", None),
+            ("cpe:/a:v:p:1 2", None),
+            ("cpe:/a:v:p:1:u:~a~b:en", None),
+            ("cpe:/a:v:p:3.0.*", None),
+            ("cpe:/a:v:p:3.0.?", None),
+            ("cpe:/a:v:p:1\\:3.0.7", None),
+            ("cpe:/a:v:p:1:3.0.7-5.el9", None),
+            ("cpe:/a:v:p:1:3-1", None),
+            ("cpe:/a:v:p:7:sp1", Some("cpe:2.3:a:v:p:7:sp1:*:*:*:*:*:*")),
+            ("cpe:/a:v:p:1:u:e:en:x", None),
+        ] {
+            assert_eq!(cpe22_to_23(uri).as_deref(), want, "{uri}");
+        }
+        let cpe = parse_cpe_parts("cpe:/a:openssl_project:openssl:1.1.1").unwrap();
+        assert_eq!(cpe.vendor, "openssl_project");
+        assert_eq!(cpe.product, "openssl");
+        assert_eq!(cpe.version.as_deref(), Some("1.1.1"));
+        assert!(parse_cpe_parts("cpe:/a:v").is_none());
+    }
+
+    #[test]
+    fn test_empty_name_matches_nothing() {
+        assert!(!fuzzy_vendor_match("openssl", ""));
+        assert!(!fuzzy_vendor_match("", "openssl"));
+        assert!(!fuzzy_vendor_match("", ""));
     }
 
     // -- OpenSSL-style letter releases (v0.3.3) --

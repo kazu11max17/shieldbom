@@ -9,7 +9,7 @@ use crate::models::{
     AffectedVersions, Component, ScanGap, Severity, VersionRangeInfo, VulnMatch, VulnSource,
 };
 use crate::version::{
-    fuzzy_vendor_match, has_prerelease_word, has_unread_fourth_part, is_date_like,
+    cpe22_to_23, fuzzy_vendor_match, has_prerelease_word, has_unread_fourth_part, is_date_like,
     is_prerelease_suffix, parse_cpe_parts, SemVer, Suffix, VersionRange, NVD_NAME_SUFFIXES,
 };
 
@@ -173,6 +173,16 @@ pub async fn query_batch<'a>(
             continue;
         }
 
+        // An empty keyword matches every CVE in NVD.
+        if cpe_of(component).is_none() && component.name.trim().is_empty() {
+            gaps.push(ScanGap::new(
+                component,
+                "NVD",
+                "no name in SBOM; not queried",
+            ));
+            continue;
+        }
+
         if streak.exhausted() {
             gaps.push(ScanGap::new(
                 component,
@@ -213,6 +223,13 @@ pub async fn query_batch<'a>(
         results.extend(vulns.into_iter().map(|v| (*component, v)));
         if let Some(reason) = gap {
             gaps.push(ScanGap::new(component, "NVD", reason));
+        } else if cpe_version_is_na(component) {
+            gaps.push(ScanGap::new(
+                component,
+                "NVD",
+                "the version in the CPE is \"-\" (not applicable); CVEs for the \
+                 component's version not looked up",
+            ));
         }
     }
 
@@ -229,6 +246,27 @@ enum Lookup {
     },
 }
 
+/// Whether the component's CPE is looked up with `-` (not applicable) as the
+/// version: NVD then does not select the CVEs by the component's version, and
+/// a CVE that lists the product as `-` (usual for hardware) is not matched
+/// with the component's version either.
+fn cpe_version_is_na(component: &Component) -> bool {
+    let Some(cpe) = cpe_of(component) else {
+        return false;
+    };
+    cpe_names_for(cpe, component).iter().any(|(_, name)| {
+        split_cpe_fields(name)
+            .get(5)
+            .is_some_and(|version| version.trim_start_matches('\\') == "-")
+    })
+}
+
+/// The component's CPE, unless it is blank: an empty `cpeName` selects every
+/// CVE in NVD.
+fn cpe_of(component: &Component) -> Option<&str> {
+    component.cpe.as_deref().filter(|c| !c.trim().is_empty())
+}
+
 /// The NVD lookups for a component. With a CPE, that CPE. Without one, a
 /// keyword search on the name and a CPE search for `<name>:<name>`: the
 /// keyword search only finds CVEs whose description contains the name, and
@@ -236,7 +274,7 @@ enum Lookup {
 /// (non-ASCII) gets the keyword search only, as a name whose NVD vendor
 /// differs from it gets no CPE results: the CPE search is a supplement.
 fn lookups_for(component: &Component) -> Vec<Lookup> {
-    if let Some(cpe) = &component.cpe {
+    if let Some(cpe) = cpe_of(component) {
         return cpe_names_for(cpe, component)
             .into_iter()
             .map(|(label, name)| Lookup::Query {
@@ -268,6 +306,9 @@ fn lookups_for(component: &Component) -> Vec<Lookup> {
 /// the CPE is looked up both with and without it.
 fn cpe_names_for(cpe: &str, component: &Component) -> Vec<(&'static str, String)> {
     let as_given = || vec![("CPE", cpe.to_string())];
+    // NVD rejects CPE 2.2 (HTTP 404).
+    let converted = cpe22_to_23(cpe);
+    let cpe = converted.as_deref().unwrap_or(cpe);
     if !cpe.starts_with("cpe:2.3:") {
         return as_given();
     }
@@ -2230,6 +2271,80 @@ mod tests {
         );
     }
 
+    // PR #3: an empty name or CPE selected every CVE in NVD.
+    #[test]
+    fn test_cpe_version_not_applicable() {
+        for (cpe, na) in [
+            ("cpe:/a:openssl:openssl:-", true),
+            ("cpe:/o:v:firmware:-:sp1", true),
+            ("cpe:2.3:a:openssl:openssl:-:*:*:*:*:*:*:*", true),
+            ("cpe:2.3:a:openssl:openssl:\\-:*:*:*:*:*:*:*", true),
+            ("cpe:2.3:a:openssl:openssl:1\\:-:*:*:*:*:*:*:*", true),
+            ("cpe:2.3:h:v:device:-:*:*:*:*:*:*:*", true),
+            ("cpe:/h:v:device:-", true),
+            ("cpe:2.3:h:v:device:1.0:*:*:*:*:*:*:*", false),
+            ("cpe:2.3:a:v:p:1.33.1-r0:*:*:*:*:*:*:*", false),
+            ("cpe:/a:openssl:openssl:3.0.7", false),
+            ("cpe:2.3:a:openssl:openssl:3.0.7:-:*:*:*:*:*:*", false),
+            ("cpe:/a:openssl:openssl", false),
+            ("", false),
+        ] {
+            let c = make_component("openssl", "3.0.7", Some(cpe));
+            assert_eq!(cpe_version_is_na(&c), na, "{cpe}");
+        }
+        assert!(!cpe_version_is_na(&make_component(
+            "openssl", "3.0.7", None
+        )));
+    }
+
+    #[tokio::test]
+    async fn test_component_without_name_is_a_gap() {
+        for (name, cpe) in [("", None), ("  ", None), ("", Some("")), ("", Some(" "))] {
+            let c = make_component(name, "1.0.0", cpe);
+            let (vulns, gaps) = query_batch(&[&c]).await.unwrap();
+            assert!(vulns.is_empty());
+            assert_eq!(gaps.len(), 1);
+            assert_eq!(gaps[0].reason, "no name in SBOM; not queried");
+        }
+        // A blank CPE is no CPE; a CPE is enough without a name.
+        assert_eq!(
+            lookups_for(&make_component("zlib", "1.0", Some(""))),
+            lookups_for(&make_component("zlib", "1.0", None))
+        );
+        let cpe = "cpe:2.3:a:zlib:zlib:1.0:*:*:*:*:*:*:*";
+        assert_eq!(
+            lookups_for(&make_component("", "1.0", Some(cpe)))[0],
+            Lookup::Query {
+                label: "CPE",
+                param: ("cpeName", cpe.to_string())
+            }
+        );
+    }
+
+    #[test]
+    fn test_cpe22_component() {
+        let c = make_component("libssl", "3.0.7", Some("cpe:/a:openssl:openssl:3.0.7"));
+        let m = |criteria: &str| cpe_matches_component(criteria, &c);
+        assert_eq!(
+            m("cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*"),
+            CpeMatch::Exact
+        );
+        assert_eq!(m("cpe:2.3:a:openssl:fips:*:*:*:*:*:*:*:*"), CpeMatch::None);
+        assert_eq!(m("cpe:2.3:a:other:openssl:*:*:*:*:*:*:*:*"), CpeMatch::None);
+        // Not readable: sent as it is, which NVD rejects (a scan gap), whether
+        // or not the component's version has the epoch.
+        for cpe in [
+            "cpe:/a:openssl:openssl:1:3.0.7-5.el9",
+            "cpe:/a:openssl:openssl:1\\:3.0.7",
+            "cpe:/a:openssl:openssl:3.0.*",
+        ] {
+            for version in ["3.0.7-5.el9", "1:3.0.7-5.el9"] {
+                let c = make_component("openssl", version, Some(cpe));
+                assert_eq!(cpe_names_for(cpe, &c), [("CPE", cpe.to_string())]);
+            }
+        }
+    }
+
     #[test]
     fn test_lookups_for_component() {
         let with_cpe = make_component(
@@ -2297,26 +2412,30 @@ mod tests {
         for (v, purl, want) in cases {
             assert_eq!(versions(v, purl), want, "{v} {purl:?}");
         }
-        // Only the version changes. CPE 2.2 is sent as it is (NVD rejects it:
-        // a scan gap), and so is one with too few fields.
+        // Only the version changes. CPE 2.2 is rewritten. One that cannot be
+        // read is sent as it is (NVD rejects it: a scan gap), and so is one
+        // with too few fields.
         for (cpe, want) in [
             (
                 "cpe:2.3:a:v\\:x:p:1\\:2.0-3:u1:*:*:*:node.js:*:*",
                 "cpe:2.3:a:v\\:x:p:2.0:u1:*:*:*:node.js:*:*",
             ),
             (
-                "cpe:/a:openssl:openssl:1%3a3.0.7",
-                "cpe:/a:openssl:openssl:1%3a3.0.7",
+                "cpe:/a:openssl:openssl:1%3a3.0.7-5.el9",
+                "cpe:2.3:a:openssl:openssl:3.0.7:*:*:*:*:*:*:*",
             ),
+            (
+                "cpe:/o:linux:linux_kernel:6.1:rc2",
+                "cpe:2.3:o:linux:linux_kernel:6.1:rc2:*:*:*:*:*:*",
+            ),
+            ("cpe:/a:openssl", "cpe:/a:openssl"),
             ("cpe:2.3:a:openssl", "cpe:2.3:a:openssl"),
         ] {
             let mut c = make_component("p", "2.0", Some(cpe));
             c.purl = rpm.map(str::to_string);
             let got = lookups_for(&c);
             assert_eq!(got.len(), 1, "{cpe}");
-            let Lookup::Query { param, .. } = &got[0] else {
-                panic!("{got:?}")
-            };
+            let Lookup::Query { param, .. } = &got[0];
             assert_eq!(param, &("cpeName", want.to_string()));
         }
 

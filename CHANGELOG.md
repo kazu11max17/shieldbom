@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A component without a name and without a CPE is no longer looked up in NVD, and is reported as
+  not checked (exit code 2). The empty name matched unrelated products: one such component
+  showed 3,835 findings (December 2026). An empty `cpe` field had a similar effect, since NVD
+  returns all CVEs for it; it is now read as no CPE. If your SBOM has such components, re-run
+  the scan and regenerate any CRA report.
+- A CPE 2.2 URI in a CycloneDX SBOM (`cpe:/a:openssl:openssl:3.0.7`) is now looked up in NVD, as
+  the CPE 2.3 name for the same product. NVD does not accept CPE 2.2, so the component was
+  reported as not checked. A CPE 2.2 URI that cannot be read is still reported as not checked.
+- A component looked up in NVD whose CPE has `-` ("not applicable") as the version, such as
+  `cpe:2.3:a:openssl:openssl:-:*:*:*:*:*:*:*`, is now reported as not checked (exit code 2),
+  with any findings that the lookup gives. The CVEs of the component's version are not found
+  with such a CPE: OpenSSL 3.0.7 showed no findings and no warning (December 2026). `-` is the
+  usual form for hardware (`cpe:2.3:h:...`), so an SBOM with hardware components can now end
+  with exit code 2. If your SBOM has such CPEs, set the version in the CPE (for hardware, add a
+  component with the CPE of the firmware and its version; the hardware component itself is still
+  reported as not checked), re-run the scan and regenerate any CRA report: it could have marked
+  the vulnerability check as passed.
+- The scan list of the server (not published on crates.io) rejects a negative `limit` or
+  `offset`. A negative `limit` returned all scans of the account instead of at most 100.
+
+Thanks to @Pierre-Gronau-ndaal for reporting the empty name, the CPE 2.2 lookup and the scan
+list in [#3](https://github.com/kazu11max17/shieldbom/pull/3); the fixes were written here from
+the bug descriptions.
+
 ## [0.3.11] - 2026-12-24
 
 ### Fixed

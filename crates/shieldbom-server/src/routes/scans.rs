@@ -39,6 +39,21 @@ pub struct ListParams {
     pub offset: Option<i64>,
 }
 
+impl ListParams {
+    /// (limit, offset) for the query. SQLite reads a negative LIMIT as no
+    /// limit.
+    fn page(&self) -> Result<(i64, i64), ApiError> {
+        let limit = self.limit.unwrap_or(20);
+        let offset = self.offset.unwrap_or(0);
+        if limit < 0 || offset < 0 {
+            return Err(ApiError::BadRequest(
+                "limit and offset must not be negative".to_string(),
+            ));
+        }
+        Ok((limit.min(100), offset))
+    }
+}
+
 pub async fn create(
     State(state): State<AppState>,
     Extension(account): Extension<AccountId>,
@@ -137,8 +152,7 @@ pub async fn list(
     Extension(account): Extension<AccountId>,
     Query(params): Query<ListParams>,
 ) -> Result<Json<Vec<ScanResponse>>, ApiError> {
-    let limit = params.limit.unwrap_or(20).min(100);
-    let offset = params.offset.unwrap_or(0);
+    let (limit, offset) = params.page()?;
 
     let db = state.db.lock().unwrap();
     let mut stmt = db.prepare(
@@ -166,4 +180,20 @@ pub async fn list(
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(Json(rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_list_page_bounds() {
+        let page = |limit, offset| ListParams { limit, offset }.page().ok();
+        assert_eq!(page(None, None), Some((20, 0)));
+        assert_eq!(page(Some(0), Some(5)), Some((0, 5)));
+        assert_eq!(page(Some(1000), None), Some((100, 0)));
+        assert_eq!(page(Some(-1), None), None);
+        assert_eq!(page(None, Some(-1)), None);
+        assert_eq!(page(Some(i64::MIN), None), None);
+    }
 }
