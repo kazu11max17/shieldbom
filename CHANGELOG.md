@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-12-24
+
 ### Fixed
 - A CPE in the SBOM whose version has an epoch or a package revision (`1\:3.0.7-5.el9`) is now
   looked up in NVD without them (`3.0.7`). NVD does not know epochs and revisions. With
