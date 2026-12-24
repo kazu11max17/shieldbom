@@ -237,10 +237,13 @@ enum Lookup {
 /// differs from it gets no CPE results: the CPE search is a supplement.
 fn lookups_for(component: &Component) -> Vec<Lookup> {
     if let Some(cpe) = &component.cpe {
-        return vec![Lookup::Query {
-            label: "CPE",
-            param: ("cpeName", cpe.clone()),
-        }];
+        return cpe_names_for(cpe, component)
+            .into_iter()
+            .map(|(label, name)| Lookup::Query {
+                label,
+                param: ("cpeName", name),
+            })
+            .collect();
     }
     let keyword = Lookup::Query {
         label: "keyword search",
@@ -256,6 +259,67 @@ fn lookups_for(component: &Component) -> Vec<Lookup> {
         ],
         None => vec![keyword],
     }
+}
+
+/// The CPE names to ask NVD for. NVD selects CVEs by the version in
+/// `cpeName`, and it does not know epochs or package revisions:
+/// `1\:3.0.7-5.el9` got no OpenSSL CVE for 3.0.7, with no error. The epoch is
+/// left out, and so is a revision. When a suffix can also be a pre-release,
+/// the CPE is looked up both with and without it.
+fn cpe_names_for(cpe: &str, component: &Component) -> Vec<(&'static str, String)> {
+    let as_given = || vec![("CPE", cpe.to_string())];
+    if !cpe.starts_with("cpe:2.3:") {
+        return as_given();
+    }
+    // cpe:2.3:part:vendor:product:version:update:...
+    let fields = split_cpe_fields(cpe);
+    let Some(&raw) = fields.get(5) else {
+        return as_given();
+    };
+    let with_version = |version: &str| {
+        let mut fields = fields.clone();
+        fields[5] = version;
+        fields.join(":")
+    };
+    let is_epoch = |e: &str| !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit());
+    let version = match raw.split_once("\\:") {
+        Some((epoch, rest)) if is_epoch(epoch) && !rest.is_empty() => rest,
+        _ => raw,
+    };
+    let unescaped = version.replace('\\', "");
+    // `-` alone is "not applicable" in a CPE.
+    let release = version
+        .split_once('-')
+        .map(|(release, _)| release.trim_end_matches('\\'))
+        .filter(|release| !release.is_empty() && !is_date_like(&unescaped));
+    let readings = suffix_readings_of(&unescaped, component.purl.as_deref());
+    match release {
+        Some(release) if readings.contains(&Suffix::Revision) => {
+            let mut names = Vec::new();
+            if readings.contains(&Suffix::PreRelease) {
+                names.push(("CPE", with_version(version)));
+            }
+            names.push(("CPE without the package revision", with_version(release)));
+            names
+        }
+        _ => vec![("CPE", with_version(version))],
+    }
+}
+
+/// The fields of a CPE 2.3 string. An escaped `\:` does not separate fields.
+fn split_cpe_fields(cpe: &str) -> Vec<&str> {
+    let mut fields = Vec::new();
+    let mut start = 0;
+    let mut escaped = false;
+    for (i, c) in cpe.char_indices() {
+        if c == ':' && !escaped {
+            fields.push(&cpe[start..i]);
+            start = i + 1;
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    fields.push(&cpe[start..]);
+    fields
 }
 
 /// A component name as a CPE 2.3 vendor or product (formatted string
@@ -494,16 +558,32 @@ const SEMVER_PURL_TYPES: [&str; 7] = ["cargo", "cocoapods", "golang", "hex", "np
 /// PURL types of distribution packages: a suffix is a package revision.
 const REVISION_PURL_TYPES: [&str; 5] = ["alpm", "apk", "deb", "opkg", "rpm"];
 
+/// The component's version without the epoch of Debian and RPM packages
+/// (`1:3.0.7-5.el9`). NVD lists upstream versions, which have none.
+fn version_without_epoch(component: &Component) -> &str {
+    without_epoch(component.version.trim())
+}
+
+fn without_epoch(version: &str) -> &str {
+    match version.split_once(':') {
+        Some((epoch, rest)) if !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()) => {
+            rest
+        }
+        _ => version,
+    }
+}
+
 /// How the suffix of the component's version can be read. `1.2.3-1` is a
 /// revision for a Debian package and a pre-release for an npm one; when
 /// nothing tells them apart, both readings are returned. A version without a
 /// suffix gets both too, for boundaries that have one (`<1.2.3-5`).
 fn suffix_readings(component: &Component) -> &'static [Suffix] {
+    suffix_readings_of(version_without_epoch(component), component.purl.as_deref())
+}
+
+fn suffix_readings_of(version: &str, purl: Option<&str>) -> &'static [Suffix] {
     const BOTH: &[Suffix] = &[Suffix::Revision, Suffix::PreRelease];
-    let version = component.version.as_str();
-    let purl_type = component
-        .purl
-        .as_deref()
+    let purl_type = purl
         .and_then(|p| p.strip_prefix("pkg:"))
         .and_then(|p| p.split('/').next())
         .map(str::to_ascii_lowercase)
@@ -554,7 +634,7 @@ fn affects_component_as(cve: &NvdCve, component: &Component, suffix: Suffix) -> 
         return Applicability::Unconfirmed;
     }
 
-    let component_version = match SemVer::parse_as(&component.version, suffix) {
+    let component_version = match SemVer::parse_as(version_without_epoch(component), suffix) {
         Some(v) => v,
         None => {
             // Cannot parse component version - fall back to accepting the match
@@ -568,7 +648,7 @@ fn affects_component_as(cve: &NvdCve, component: &Component, suffix: Suffix) -> 
         }
     };
 
-    let fourth_unread = has_unread_fourth_part(&component.version);
+    let fourth_unread = has_unread_fourth_part(version_without_epoch(component));
 
     // A matching CPE entry whose version could not be compared, or whose
     // product only loosely matches the component name. If nothing else
@@ -611,6 +691,9 @@ fn affects_component_as(cve: &NvdCve, component: &Component, suffix: Suffix) -> 
                 } else if fourth_unread && range.splits_release_of(&component_version) {
                     // 5.2.4.Final and `<5.2.4.3`: the order is not known.
                     not_comparable = true;
+                } else if range.numbers_builds_of(&component_version) {
+                    // 7.1.1.43 and `<7.1.1-44`: may be the same numbering.
+                    not_comparable = true;
                 } else if range.is_unbounded() {
                     // No version range specified in the match criteria.
                     // Check if the CPE itself has a specific version.
@@ -630,6 +713,7 @@ fn affects_component_as(cve: &NvdCve, component: &Component, suffix: Suffix) -> 
                                     &cpe_ver,
                                     &cpe_match.criteria,
                                 ) || component_version.is_fourth_part_of(&cpe_ver)
+                                    || component_version.may_be_build_of(&cpe_ver)
                                     || (fourth_unread
                                         && cpe_ver.splits_release_of(&component_version))
                                 {
@@ -941,7 +1025,7 @@ fn extract_version_info(cve: &NvdCve, component: &Component) -> (AffectedVersion
                         cpe_match.version_end_including.as_deref(),
                         Some(end_excl),
                     );
-                    match SemVer::parse_as(&component.version, suffix) {
+                    match SemVer::parse_as(version_without_epoch(component), suffix) {
                         Some(ref ver) if !range.unparsed => {
                             if range.contains(ver) && fixed_versions[i].is_none() {
                                 fixed_versions[i] = Some(end_excl.clone());
@@ -1953,6 +2037,112 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_epoch_is_not_part_of_the_version() {
+        use Applicability::{Confirmed, NotAffected, Unconfirmed};
+        const CPE: &str = "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*";
+        let cve = openssl_cve(CPE, Some("3.0.0"), Some("3.0.8"));
+        let four = openssl_cve(CPE, None, Some("1.2.3.4"));
+        for (cve, v, purl, want) in [
+            (
+                &cve,
+                "1:3.0.7-5.el9",
+                Some("pkg:rpm/centos/openssl"),
+                Confirmed,
+            ),
+            (
+                &cve,
+                "1:3.0.8-1.el9",
+                Some("pkg:rpm/centos/openssl"),
+                NotAffected,
+            ),
+            (
+                &cve,
+                "1:1.1.1k-9.el8",
+                Some("pkg:rpm/centos/openssl"),
+                NotAffected,
+            ),
+            (
+                &cve,
+                "0:3.0.8-1",
+                Some("pkg:deb/debian/openssl"),
+                NotAffected,
+            ),
+            (&cve, "12:3.0.7", None, Confirmed),
+            (&cve, "1:3.0.8", None, NotAffected),
+            // As without the epoch: a pre-release of the fix, not certain.
+            (
+                &cve,
+                "1:3.0.8-0.1.rc1.el9",
+                Some("pkg:rpm/centos/openssl"),
+                Unconfirmed,
+            ),
+            (
+                &four,
+                "1:1.2.3.3-1",
+                Some("pkg:deb/debian/openssl"),
+                Confirmed,
+            ),
+            (
+                &four,
+                "1:1.2.3.4-1",
+                Some("pkg:deb/debian/openssl"),
+                NotAffected,
+            ),
+            (
+                &four,
+                "1:1.2.3.dfsg-1",
+                Some("pkg:deb/debian/openssl"),
+                Unconfirmed,
+            ),
+            // Not an epoch, or nothing after it: cannot be read, so it is
+            // reported, as before.
+            (&cve, "a:3.0.8", None, Confirmed),
+            (&cve, ":3.0.8", None, Confirmed),
+            (&cve, "1:", None, Confirmed),
+        ] {
+            let mut c = make_component("openssl", v, None);
+            c.purl = purl.map(str::to_string);
+            assert_eq!(affects_component(cve, &c), want, "{v}");
+        }
+        // The fixed version is found as well.
+        let c = make_component("openssl", "1:3.0.7-5.el9", None);
+        assert_eq!(extract_version_info(&cve, &c).1.as_deref(), Some("3.0.8"));
+    }
+
+    // ImageMagick 7.1.1-43 is 7.1.1.43 in Debian. CVE-2025-43965 is
+    // `<7.1.1-44`: 43 must not be read as later than 7.1.1.
+    #[test]
+    fn test_build_number_written_as_a_fourth_part() {
+        use Applicability::{Confirmed, NotAffected, Unconfirmed};
+        const CPE: &str = "cpe:2.3:a:imagemagick:imagemagick:*:*:*:*:*:*:*:*";
+        let before = openssl_cve(CPE, None, Some("7.1.1-44"));
+        let from = openssl_cve(CPE, Some("7.1.1-44"), Some("7.1.2"));
+        let rc = openssl_cve(CPE, None, Some("7.1.1-rc1"));
+        let only = openssl_cve(
+            "cpe:2.3:a:imagemagick:imagemagick:7.1.1-43:*:*:*:*:*:*:*",
+            None,
+            None,
+        );
+        for (cve, v, want) in [
+            (&before, "8:7.1.1.43+dfsg1-1", Unconfirmed),
+            (&before, "7.1.1.43+dfsg1-1", Unconfirmed),
+            (&from, "8:7.1.1.43+dfsg1-1", Unconfirmed),
+            (&only, "8:7.1.1.43+dfsg1-1", Unconfirmed),
+            (&before, "8:7.1.0.62+dfsg1-1", Confirmed),
+            (&before, "8:7.1.2.1+dfsg1-1", NotAffected),
+            (&only, "8:7.1.2.1+dfsg1-1", NotAffected),
+            // `-rc1` is not a build number.
+            (&rc, "8:7.1.1.43+dfsg1-1", NotAffected),
+        ] {
+            for purl in [Some("pkg:deb/debian/imagemagick"), None] {
+                let mut c = make_component("imagemagick", v, None);
+                c.purl = purl.map(str::to_string);
+                assert_eq!(affects_component(cve, &c), want, "{v} {purl:?}");
+            }
+        }
+    }
+
     // A four-part version with the pre-release word before the `-`.
     #[test]
     fn test_prerelease_word_before_the_revision() {
@@ -2057,6 +2247,79 @@ mod tests {
                 ),
             }]
         );
+        // Without the epoch and the package revision of the CPE's version.
+        let versions = |v: &str, purl: Option<&str>| -> Vec<String> {
+            let mut c = make_component(
+                "openssl",
+                "3.0.7",
+                Some(&format!("cpe:2.3:a:openssl:openssl:{v}:*:*:*:*:*:*:*")),
+            );
+            c.purl = purl.map(str::to_string);
+            lookups_for(&c)
+                .into_iter()
+                .map(|l| match l {
+                    Lookup::Query {
+                        param: ("cpeName", name),
+                        ..
+                    } => name
+                        .strip_prefix("cpe:2.3:a:openssl:openssl:")
+                        .and_then(|n| n.strip_suffix(":*:*:*:*:*:*:*"))
+                        .unwrap()
+                        .to_string(),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let rpm = Some("pkg:rpm/centos/openssl");
+        let deb = Some("pkg:deb/debian/openssl");
+        let cases: [(&str, Option<&str>, &[&str]); 18] = [
+            ("1\\:3.0.7-5.el9", rpm, &["3.0.7"]),
+            ("1\\:3.0.7\\-5.el9", rpm, &["3.0.7"]),
+            ("3.0.7-5.el9", rpm, &["3.0.7"]),
+            ("3.0.7-r0", None, &["3.0.7"]),
+            ("1\\:3.0.7", None, &["3.0.7"]),
+            ("1\\:9.2p1-2", deb, &["9.2p1"]),
+            ("1\\:1.2.13\\+dfsg-1", deb, &["1.2.13\\+dfsg"]),
+            // A revision or a pre-release: both.
+            ("3.0.7-1", None, &["3.0.7-1", "3.0.7"]),
+            ("1\\:3.0.7-1", None, &["3.0.7-1", "3.0.7"]),
+            ("3.0.7-0.1.rc1.el9", rpm, &["3.0.7-0.1.rc1.el9", "3.0.7"]),
+            // As given.
+            ("3.0.7", rpm, &["3.0.7"]),
+            ("3.0.7-rc1", rpm, &["3.0.7-rc1"]),
+            ("3.0.7-1", Some("pkg:npm/openssl"), &["3.0.7-1"]),
+            ("2023-11-16", None, &["2023-11-16"]),
+            ("-", rpm, &["-"]),
+            ("*", rpm, &["*"]),
+            ("1\\:", rpm, &["1\\:"]),
+            ("a\\:3.0.7", None, &["a\\:3.0.7"]),
+        ];
+        for (v, purl, want) in cases {
+            assert_eq!(versions(v, purl), want, "{v} {purl:?}");
+        }
+        // Only the version changes. CPE 2.2 is sent as it is (NVD rejects it:
+        // a scan gap), and so is one with too few fields.
+        for (cpe, want) in [
+            (
+                "cpe:2.3:a:v\\:x:p:1\\:2.0-3:u1:*:*:*:node.js:*:*",
+                "cpe:2.3:a:v\\:x:p:2.0:u1:*:*:*:node.js:*:*",
+            ),
+            (
+                "cpe:/a:openssl:openssl:1%3a3.0.7",
+                "cpe:/a:openssl:openssl:1%3a3.0.7",
+            ),
+            ("cpe:2.3:a:openssl", "cpe:2.3:a:openssl"),
+        ] {
+            let mut c = make_component("p", "2.0", Some(cpe));
+            c.purl = rpm.map(str::to_string);
+            let got = lookups_for(&c);
+            assert_eq!(got.len(), 1, "{cpe}");
+            let Lookup::Query { param, .. } = &got[0] else {
+                panic!("{got:?}")
+            };
+            assert_eq!(param, &("cpeName", want.to_string()));
+        }
+
         let bare = make_component("OpenSSL", "1.1.1k", None);
         assert_eq!(
             lookups_for(&bare),

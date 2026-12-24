@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A CPE in the SBOM whose version has an epoch or a package revision (`1\:3.0.7-5.el9`) is now
+  looked up in NVD without them (`3.0.7`). NVD does not know epochs and revisions. With
+  `cpe:2.3:a:openssl:openssl:1\:3.0.7-5.el9` none of the 67 CVEs that NVD lists for OpenSSL
+  3.0.7 were reported, and with `3.0.7-5.el9` 4 of them were missing (December 2026), with no
+  warning in the scan result. When it is not clear whether the suffix is a revision or a
+  pre-release, the CPE is looked up both with and without it, so the lookup takes longer. If
+  your SBOM has such CPEs, re-run the scan with this release and regenerate any CRA report: it
+  could show `PASS` or `REVIEW` with CVEs missing.
+- The epoch of a Debian or RPM version (`1:3.0.7-5.el9`) is now left out when the version is
+  compared with NVD's. A version with an epoch could not be read, so every CVE that NVD lists
+  for the product was reported, most of them as confirmed. OpenSSL `1:3.0.7-5.el9` with a
+  `pkg:rpm/centos` PURL showed 750 findings; it now shows 199 (67 confirmed, December 2026). A
+  CRA report could show `FAIL` because of CVEs that do not apply to the version; if your SBOM
+  has such versions, re-run the scan and regenerate the report. A version that cannot be read
+  for another reason (such as `1.2.13+dfsg-1` or `9.2p1`) is still reported against every CVE
+  that NVD returns for the component. Offline scans are not changed.
+- A version that writes NVD's build number as a fourth part (ImageMagick `7.1.1-43` is
+  `7.1.1.43` in Debian) is now reported as unconfirmed against a boundary such as `<7.1.1-44`.
+  `7.1.1.43` was read as later than `7.1.1-44`, so CVE-2025-43965 was not reported, with no
+  warning in the scan result. Against a boundary like `>=7.1.1-44` it was confirmed before. If
+  your SBOM has such versions, re-run the scan and regenerate any CRA report. With a CPE in the
+  SBOM, such a CVE can still be missing, since NVD selects the CVEs by the version in the CPE.
+
 ## [0.3.10] - 2026-12-24
 
 If you ran an online scan with 0.3.9 or earlier, re-run it with this release or later and

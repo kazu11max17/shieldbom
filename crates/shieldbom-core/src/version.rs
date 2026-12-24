@@ -257,6 +257,20 @@ impl SemVer {
         self.fourth > 0 && self.same_three_parts(other)
     }
 
+    /// True when `bound` numbers its builds after a `-` and `self` may write
+    /// the same number as a fourth part: ImageMagick `7.1.1-43` is `7.1.1.43`
+    /// in Debian. The order of the two is then not known.
+    pub fn may_be_build_of(&self, bound: &SemVer) -> bool {
+        self.fourth > 0
+            && bound.fourth == 0
+            && self.same_three_parts(bound)
+            && bound
+                .pre
+                .as_ref()
+                .or(bound.revision.as_ref())
+                .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+    }
+
     /// Returns true if this is a pre-release version.
     pub fn is_prerelease(&self) -> bool {
         self.pre.is_some()
@@ -471,6 +485,16 @@ impl VersionRange {
     /// True when a boundary is a four-part version of the same three-part
     /// release as `version` (`<5.2.4.3` for `5.2.4.Final`).
     pub fn splits_release_of(&self, version: &SemVer) -> bool {
+        self.bounds().any(|bound| bound.splits_release_of(version))
+    }
+
+    /// True when `version` may be a build that a boundary numbers after a `-`
+    /// (`7.1.1.43` and `<7.1.1-44`).
+    pub fn numbers_builds_of(&self, version: &SemVer) -> bool {
+        self.bounds().any(|bound| version.may_be_build_of(bound))
+    }
+
+    fn bounds(&self) -> impl Iterator<Item = &SemVer> {
         [
             &self.start_including,
             &self.start_excluding,
@@ -479,7 +503,6 @@ impl VersionRange {
         ]
         .into_iter()
         .flatten()
-        .any(|bound| bound.splits_release_of(version))
     }
 
     /// Returns true if this range has no bounds at all (matches everything).
