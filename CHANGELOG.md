@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.12] - 2026-12-25
+
 ### Fixed
 - A component without a name and without a CPE is no longer looked up in NVD, and is reported as
   not checked (exit code 2). The empty name matched unrelated products: one such component
