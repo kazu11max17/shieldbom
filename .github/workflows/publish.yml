@@ -1,0 +1,90 @@
+name: Publish to crates.io
+
+# Started by hand from a release tag (Actions > Publish to crates.io > Run
+# workflow > choose the tag). A published version cannot be replaced.
+# crates.io accepts the upload through trusted publishing: no token is stored.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Builds the packages without access to crates.io, so that build scripts of
+  # dependencies never run where a publishing token can be requested.
+  verify:
+    name: Verify the packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag matches the version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" != "tag" ]; then
+            echo "::error::Run this workflow from a release tag, not from a branch."
+            exit 1
+          fi
+          for crate in shieldbom-core shieldbom; do
+            version=$(cargo metadata --locked --no-deps --format-version 1 \
+              | jq -er --arg c "$crate" '.packages[] | select(.name == $c) | .version')
+            if [ "$TAG" != "v$version" ]; then
+              echo "::error::The tag is $TAG but $crate has version $version."
+              exit 1
+            fi
+          done
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Build the packages
+        run: cargo package --locked -p shieldbom-core -p shieldbom
+
+  publish:
+    name: Publish
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write # for trusted publishing
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Get a temporary crates.io token
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      # The CLI needs the core crate on crates.io first. A version that is
+      # already published is skipped, so a failed run can be started again.
+      # --no-verify: the packages were built in the job above.
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=${TAG#v}
+          for crate in shieldbom-core shieldbom; do
+            index=$(curl --fail --silent --show-error --retry 3 "https://index.crates.io/sh/ie/$crate")
+            if jq -e --arg v "$version" 'select(.vers == $v)' <<< "$index" > /dev/null; then
+              echo "$crate $version is already on crates.io, skipped."
+              continue
+            fi
+            cargo publish --locked --no-verify -p "$crate"
+          done
