@@ -14,11 +14,9 @@ Include:
 - Potential impact
 - Suggested fix (if any)
 
-## Response Timeline
+## Response
 
-- **Acknowledgment**: Within 48 hours
-- **Initial assessment**: Within 1 week
-- **Fix or mitigation**: Depends on severity, but we aim for patches within 30 days for critical issues
+ShieldBOM is maintained in spare time, so there is no guaranteed response time. Reports are read and answered as soon as possible, and serious vulnerabilities are fixed first.
 
 ## Scope
 
@@ -26,7 +24,4 @@ This policy covers the ShieldBOM CLI tool and its dependencies. Issues in upstre
 
 ## Supported Versions
 
-| Version | Supported |
-|---------|-----------|
-| 0.3.1 and later | Yes |
-| 0.3.0 and earlier | No (can under-report vulnerabilities; upgrade to 0.3.1 or later) |
+Only the latest release receives fixes. Please upgrade before reporting.
