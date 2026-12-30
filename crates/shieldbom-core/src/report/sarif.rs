@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use super::truncate_str;
 use crate::models::{AnalysisReport, Severity, VulnMatch};
+use crate::vex::VexFinding;
 
 const SARIF_SCHEMA: &str = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json";
 const SARIF_VERSION: &str = "2.1.0";
@@ -169,9 +170,21 @@ struct SarifResult {
     message: SarifMessage,
     /// Where the issue was found (component as logical location).
     locations: Vec<SarifLocation>,
+    /// Set on findings that a VEX statement sets aside. The other results of
+    /// the run then have an empty list, meaning "not suppressed".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suppressions: Option<Vec<SarifSuppression>>,
     /// Custom properties.
     #[serde(skip_serializing_if = "Option::is_none")]
     properties: Option<SarifPropertyBag>,
+}
+
+/// A decision, kept outside the scanned file, not to act on a result.
+#[derive(Debug, Serialize, PartialEq)]
+struct SarifSuppression {
+    kind: &'static str,
+    status: &'static str,
+    justification: String,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -269,7 +282,8 @@ impl SarifLog {
         let mut rule_index_map: HashMap<String, usize> = HashMap::new();
         let mut rules: Vec<SarifReportingDescriptor> = Vec::new();
 
-        for vuln in &report.vulnerabilities {
+        let set_aside = report.vex_findings.iter().map(|f| &f.vulnerability);
+        for vuln in report.vulnerabilities.iter().chain(set_aside) {
             if rule_index_map.contains_key(&vuln.cve_id) {
                 continue;
             }
@@ -306,6 +320,12 @@ impl SarifLog {
             .vulnerabilities
             .iter()
             .map(|vuln| build_result(vuln, &rule_index_map, report))
+            .chain(
+                report
+                    .vex_findings
+                    .iter()
+                    .map(|f| build_vex_result(f, &rule_index_map, report)),
+            )
             .collect();
 
         // Artifact: the SBOM file that was scanned
@@ -423,6 +443,26 @@ fn gap_notifications(report: &AnalysisReport) -> Vec<SarifNotification> {
     notes
 }
 
+/// A finding set aside by a VEX statement: the same result, suppressed.
+fn build_vex_result(
+    finding: &VexFinding,
+    rule_index_map: &HashMap<String, usize>,
+    report: &AnalysisReport,
+) -> SarifResult {
+    let mut result = build_result(&finding.vulnerability, rule_index_map, report);
+    result.suppressions = Some(vec![SarifSuppression {
+        kind: "external",
+        status: "accepted",
+        justification: format!(
+            "VEX {} (author: {}, document: {})",
+            super::vex_statement(finding),
+            super::single_line(&finding.author),
+            super::single_line(&finding.document)
+        ),
+    }]);
+    result
+}
+
 fn build_result(
     vuln: &VulnMatch,
     rule_index_map: &HashMap<String, usize>,
@@ -473,6 +513,7 @@ fn build_result(
                 kind: "module".to_string(),
             }],
         }],
+        suppressions: (!report.vex_findings.is_empty()).then(Vec::new),
         properties: Some(SarifPropertyBag {
             cvss_score: vuln.cvss_score,
             severity: Some(vuln.severity.to_string()),

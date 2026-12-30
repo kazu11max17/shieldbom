@@ -237,6 +237,8 @@
     font-size: 0.7rem;
     line-height: 1.5;
   }
+  .vex-heading { margin: 1.5rem 1.5rem 0.5rem; font-size: 1rem; }
+  .vex-note { margin: 0 1.5rem 0.75rem; font-size: 0.85rem; }
 </style>
 </head>
 <body>
@@ -365,7 +367,33 @@
       </tbody>
     </table>
     {% else %}
-    <div class="empty-state">{% if scan_gap_count > 0 %}Scan incomplete: nothing was found in the lookups that succeeded. This is not a clean result.{% elif offline %}Offline scan: nothing was found in the local database snapshot. This is not a complete scan.{% elif unverified_count > 0 %}Nothing was found, but {{ unverified_count }} Debian/Ubuntu component(s) could not be verified: without source package information (an `upstream` qualifier) vulnerabilities may have been missed. This is not a clean result.{% else %}No known vulnerabilities found in scanned components.{% endif %}</div>
+    <div class="empty-state">{% if scan_gap_count > 0 %}Scan incomplete: nothing was found in the lookups that succeeded. This is not a clean result.{% elif offline %}Offline scan: nothing was found in the local database snapshot. This is not a complete scan.{% elif unverified_count > 0 %}Nothing was found, but {{ unverified_count }} Debian/Ubuntu component(s) could not be verified: without source package information (an `upstream` qualifier) vulnerabilities may have been missed. This is not a clean result.{% elif vex_findings | length > 0 %}No findings other than those set aside by VEX statements below.{% else %}No known vulnerabilities found in scanned components.{% endif %}</div>
+    {% endif %}
+    {% if vex_findings | length > 0 %}
+    <h3 class="vex-heading">{{ vex_heading }} ({{ vex_findings | length }})</h3>
+    <p class="vex-note">{{ vex_note }}</p>
+    <table>
+      <thead>
+        <tr>
+          <th>CVE ID</th>
+          <th>Severity</th>
+          <th>Component</th>
+          <th>Statement</th>
+          <th>Author, date, document</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for v in vex_findings %}
+        <tr>
+          <td><strong>{{ v.cve_id }}</strong>{% if v.in_kev %}<br>CISA KEV{% endif %}</td>
+          <td><span class="severity-badge severity-{{ v.severity_class }}">{{ v.severity }}</span></td>
+          <td>{{ v.component }}</td>
+          <td class="description">{{ v.statement }}</td>
+          <td class="description">{{ v.source }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
     {% endif %}
   </section>
 

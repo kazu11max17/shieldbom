@@ -20,6 +20,7 @@ ShieldBOM parses SBOM files (SPDX, CycloneDX), matches components against known 
 - **Vulnerability matching** -- OSV.dev by PURL, NVD by CPE (or, without one, by keyword and by product name), with CVSS severity and the CISA KEV catalogue. In online scans, a lookup that fails or cannot be made is reported as an incomplete scan, not as "no vulnerabilities". A lookup that succeeds can still miss vulnerabilities, and offline scans cover less (see Quick Start)
 - **License conflict detection** -- Flags known-incompatible combinations (e.g., GPL-3.0 + proprietary)
 - **Multiple output formats** -- Human-readable table, JSON, SARIF 2.1.0, HTML, and an EU CRA readiness report
+- **OpenVEX** -- `--vex` reads OpenVEX 0.2.0 files. Findings they mark `not_affected` or `fixed` are listed separately, never dropped
 - **Offline mode** -- Download a vulnerability DB snapshot with `shieldbom db update`, then scan without network access. The snapshot covers only a fixed set of packages (no C/C++ components today); components outside it are listed as not in the snapshot (see Quick Start)
 - **Single binary** -- No runtime dependencies; works on Linux, macOS, and Windows
 - **Non-zero exit codes** -- Fails the build when policy violations are found (severity threshold configurable)
@@ -128,7 +129,26 @@ shieldbom scan product.cdx.xml --format sarif > results.sarif
 # Only fail on critical/high severity
 shieldbom scan product.cdx.json --severity high
 
+# Apply OpenVEX statements (repeat --vex for more files)
+shieldbom scan product.cdx.json --vex product.openvex.json
 ```
+
+#### OpenVEX (`--vex`)
+
+A statement with the status `not_affected` or `fixed` sets a finding aside only when both are exactly the same as in the finding:
+
+- the vulnerability ID (the statement's `name` or one of its `aliases`). ShieldBOM shows the CVE ID when a vulnerability has one, so name the CVE. The same goes for `affected`: ShieldBOM does not know that a GHSA ID and a CVE ID belong together unless a statement lists both
+- the PURL of the component in the SBOM, including its version and qualifiers. The product's `identifiers.purl` is used, or its `@id` when that is a PURL. CPEs and hashes are not compared, and statements limited to `subcomponents` do not set anything aside
+
+Such findings move to a separate section with the status, the reason and the author. They are no longer in the severity counts and do not affect the exit code.
+
+A statement with the status `affected` or `under_investigation` keeps the finding, and is matched more loosely: PURL qualifiers and letter case are ignored, a PURL without a version is about every version, and `subcomponents` count too. Without any PURL it cannot be applied; stderr then shows a warning. The latest statement about a finding decides, across all files (`timestamp`; for a statement that keeps the finding, its own `last_updated` if that is later). When a statement that keeps the finding has the same time as one that sets it aside, the finding stays. `not_affected` and `fixed` statements dated in the future are not used. Pass only the latest version of each VEX document: a statement that was removed in a newer version still counts if you also pass the old one.
+
+A file that ShieldBOM cannot use (not OpenVEX 0.2.0, or a field that ShieldBOM needs is missing or invalid) stops the scan with exit code 2. stderr shows how many statements named no finding.
+
+**ShieldBOM does not check whether a statement is true, who wrote it, or a signature.** Only use VEX files you trust. The CRA report never issues `PASS` for the vulnerability item when a finding was set aside this way, and the badge is not green. In SARIF such findings are results with `suppressions`; whether a viewer hides them depends on the viewer.
+
+CSAF and CycloneDX VEX are not supported.
 
 ### `validate` -- Check SBOM format and completeness
 
@@ -150,9 +170,9 @@ shieldbom db info
 
 | Code | Meaning |
 |------|---------|
-| 0 | No issues found above the severity threshold |
+| 0 | No issues found above the severity threshold (findings set aside with `--vex` do not count) |
 | 1 | Vulnerabilities or license conflicts detected |
-| 2 | Input error (malformed SBOM, missing file), or scan incomplete (one or more vulnerability lookups failed) -- takes precedence over 1 |
+| 2 | Input error (malformed SBOM or VEX file, missing file), or scan incomplete (one or more vulnerability lookups failed) -- takes precedence over 1 |
 
 ## Output Formats
 
@@ -209,7 +229,7 @@ Statuses are deliberately conservative:
 
 Two consequences worth knowing:
 
-- **Severity is not exploitability.** Annex I, Part I, point (2)(a) concerns *known exploitable* vulnerabilities, so in an online scan a `PASS` is only issued when no known vulnerabilities were found and every lookup succeeded. Anything listed in the [CISA KEV catalogue](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) is a `FAIL`; other findings, and any incomplete scan, are `REVIEW`. With `--offline` the KEV catalogue is not consulted and lookup completeness is not tracked, so this item is always `REVIEW`; do not rely on an offline CRA report for it. A `PASS` means that the lookups found no known vulnerability, not that the product has none: lookups can miss vulnerabilities (see Quick Start).
+- **Severity is not exploitability.** Annex I, Part I, point (2)(a) concerns *known exploitable* vulnerabilities, so in an online scan a `PASS` is only issued when no known vulnerabilities were found, every lookup succeeded and no finding was set aside with `--vex`. A confirmed match listed in the [CISA KEV catalogue](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) is a `FAIL` unless a VEX statement sets it aside (the report still names it); other findings, findings set aside with `--vex`, and any incomplete scan, are `REVIEW`. With `--offline` the KEV catalogue is not consulted and lookup completeness is not tracked, so this item is always `REVIEW`; do not rely on an offline CRA report for it. A `PASS` means that the lookups found no known vulnerability, not that the product has none: lookups can miss vulnerabilities (see Quick Start).
 - **Running a scan is not a process.** "Vulnerability handling process in place" is always `N/A`. Annex I, Part II requires remediation without delay and regular testing, which no single scan demonstrates.
 
 ## Roadmap

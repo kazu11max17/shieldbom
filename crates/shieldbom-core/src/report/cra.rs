@@ -138,6 +138,9 @@ fn build_context(report: &AnalysisReport, product: &ProductMetadata) -> Result<t
         })
         .collect();
     ctx.insert("vulnerabilities", &vulns);
+    ctx.insert("vex_findings", &super::vex_rows(report));
+    ctx.insert("vex_heading", super::VEX_HEADING);
+    ctx.insert("vex_note", super::VEX_NOTE);
 
     // Essential requirements checklist
     let checklist = build_checklist(report, product);
@@ -215,6 +218,32 @@ fn unverified_note(count: usize) -> String {
     )
 }
 
+/// Evidence sentence for findings set aside by VEX statements.
+fn vex_note(report: &AnalysisReport) -> String {
+    let count = report.vex_findings.len();
+    if count == 0 {
+        return String::new();
+    }
+    let kev: Vec<&str> = report
+        .vex_findings
+        .iter()
+        .filter(|f| f.vulnerability.in_kev)
+        .map(|f| f.vulnerability.cve_id.as_str())
+        .collect();
+    format!(
+        " {count} further finding(s) were set aside because the VEX files given to this scan mark them as not_affected or fixed; this tool does not verify those statements, and the manufacturer must be able to support them.{}",
+        if kev.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " {} of them are listed in the CISA KEV catalogue: {}.",
+                kev.len(),
+                truncate_str(&kev.join(", "), 300)
+            )
+        }
+    )
+}
+
 fn build_checklist(report: &AnalysisReport, product: &ProductMetadata) -> Vec<ChecklistItem> {
     let has_any_vuln = report.stats.total_vulns > 0;
     // A lookup that failed says nothing about the component it was for, so an
@@ -249,10 +278,12 @@ fn build_checklist(report: &AnalysisReport, product: &ProductMetadata) -> Vec<Ch
         .collect();
     let unconfirmed = report.stats.unconfirmed;
     // Appended to every evidence variant, so the CVE ids are never lost.
+    let has_vex = !report.vex_findings.is_empty();
     let unconfirmed_detail = format!(
-        "{}{}",
+        "{}{}{}",
         unconfirmed_kev_note(&unconfirmed_kev),
-        unconfirmed_note(unconfirmed)
+        unconfirmed_note(unconfirmed),
+        vex_note(report)
     );
 
     let missing_licenses = report
@@ -267,10 +298,11 @@ fn build_checklist(report: &AnalysisReport, product: &ProductMetadata) -> Vec<Ch
             cra_reference: "Annex I, Part I, point (2)(a)".to_string(),
             status: if !kev_ids.is_empty() {
                 STATUS_FAIL.to_string()
-            } else if has_any_vuln || incomplete || offline || unverified > 0 {
+            } else if has_any_vuln || incomplete || offline || unverified > 0 || has_vex {
                 // Severity is not exploitability, so no Pass can be claimed while
                 // any known vulnerability remains — nor while part of the scan
-                // did not run, nor from an offline snapshot.
+                // did not run, nor from an offline snapshot, nor when a finding
+                // was set aside on the word of a VEX file.
                 STATUS_REVIEW.to_string()
             } else {
                 STATUS_PASS.to_string()
@@ -307,18 +339,21 @@ fn build_checklist(report: &AnalysisReport, product: &ProductMetadata) -> Vec<Ch
                     report.stats.low,
                     report.stats.unknown,
                     if unconfirmed_kev.is_empty() {
-                        "None are listed in the CISA KEV catalogue, but exploitability must be assessed by the manufacturer."
+                        "None of these is listed in the CISA KEV catalogue, but exploitability must be assessed by the manufacturer."
                     } else {
-                        "None confirmed to apply is listed in the CISA KEV catalogue; exploitability must be assessed by the manufacturer."
+                        "None of these confirmed to apply is listed in the CISA KEV catalogue; exploitability must be assessed by the manufacturer."
                     },
                     unconfirmed_detail,
                     unverified_note(unverified)
                 )
             } else if unverified > 0 {
                 format!(
-                    "No known vulnerabilities detected, but this cannot be relied on:{}",
-                    unverified_note(unverified)
+                    "No known vulnerabilities detected, but this cannot be relied on:{}{}",
+                    unverified_note(unverified),
+                    unconfirmed_detail
                 )
+            } else if has_vex {
+                format!("No known vulnerabilities remain apart from those set aside by VEX statements.{unconfirmed_detail}")
             } else {
                 "No known vulnerabilities detected in the SBOM components against the consulted databases.".to_string()
             },
@@ -388,17 +423,17 @@ fn build_checklist(report: &AnalysisReport, product: &ProductMetadata) -> Vec<Ch
             // row reports what was observed instead of judging compliance.
             status: STATUS_REVIEW.to_string(),
             evidence: format!(
-                "{} components analysed; {} known vulnerabilit(y/ies) attributable to them ({}). {} component(s) lack license information, which limits provenance review. Due diligence under Article 13(5) covers more than this tool observes.{}",
+                "{} components analysed; {} known vulnerabilit(y/ies) attributable to them ({}). {} component(s) lack license information, which limits provenance review. Due diligence under Article 13(5) covers more than this tool observes.{}{}",
                 report.stats.total_components,
                 report.stats.total_vulns,
                 if offline {
                     "CISA KEV catalogue not checked".to_string()
                 } else {
                     if unconfirmed_kev.is_empty() {
-                        format!("{} in the CISA KEV catalogue", kev_ids.len())
+                        format!("{} of these in the CISA KEV catalogue", kev_ids.len())
                     } else {
                         format!(
-                            "{} in the CISA KEV catalogue, {} of them unconfirmed",
+                            "{} of these in the CISA KEV catalogue, {} of them unconfirmed",
                             kev_ids.len() + unconfirmed_kev.len(),
                             unconfirmed_kev.len()
                         )
@@ -411,7 +446,8 @@ fn build_checklist(report: &AnalysisReport, product: &ProductMetadata) -> Vec<Ch
                     " Offline scan: only the local database snapshot was consulted."
                 } else {
                     ""
-                }
+                },
+                vex_note(report)
             ),
         },
     ]
@@ -1224,7 +1260,7 @@ mod tests {
         let report = sample_report().with_scan_gaps(vec![gap("zlib")]);
         let checklist = build_checklist(&report, &ProductMetadata::default());
         assert_ne!(checklist[0].status, "Pass");
-        assert!(!checklist[0].evidence.contains("None are listed"));
+        assert!(!checklist[0].evidence.contains("None of these"));
     }
 
     #[test]
@@ -1269,7 +1305,7 @@ mod tests {
         let report = sample_report().with_offline(true);
         let checklist = build_checklist(&report, &ProductMetadata::default());
         assert_ne!(checklist[0].status, "Pass");
-        assert!(!checklist[0].evidence.contains("None are listed"));
+        assert!(!checklist[0].evidence.contains("None of these"));
         assert!(checklist[5]
             .evidence
             .contains("CISA KEV catalogue not checked"));
@@ -1393,7 +1429,7 @@ mod tests {
         let art_13_5 = checklist.last().unwrap();
         assert!(art_13_5
             .evidence
-            .contains("2 in the CISA KEV catalogue, 1 of them unconfirmed"));
+            .contains("2 of these in the CISA KEV catalogue, 1 of them unconfirmed"));
     }
 
     // Regression: in an incomplete scan the unconfirmed KEV id was dropped.

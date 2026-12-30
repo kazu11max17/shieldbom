@@ -36,6 +36,7 @@ mod commands {
     use shieldbom_core::parser;
     use shieldbom_core::report;
     use shieldbom_core::report::OutputFormat;
+    use shieldbom_core::vex;
     use shieldbom_core::vuln;
 
     pub async fn scan(args: Box<ScanArgs>) -> Result<()> {
@@ -45,6 +46,19 @@ mod commands {
                 "--sync requires an API key. Set --api-key or SHIELDBOM_API_KEY environment variable.\n\
                  Register at your ShieldBOM server: POST /api/v1/auth/register"
             );
+        }
+
+        // Before any lookup: a file that cannot be used must not cost a scan,
+        // and must not be ignored.
+        let mut vex_documents = Vec::new();
+        for path in &args.vex {
+            match vex::load(path) {
+                Ok(document) => vex_documents.push(document),
+                Err(e) => {
+                    eprintln!("Error: {e:#}");
+                    std::process::exit(2);
+                }
+            }
         }
 
         // DB checks (offline mode only; online mode uses live APIs). With
@@ -98,6 +112,39 @@ mod commands {
             (outcome.vulns, outcome.gaps, outcome.unverified, Vec::new())
         };
         eprintln!("Found {} vulnerabilities", vulns.len());
+        let vex = vex::apply(&vex_documents, &sbom.components, vulns);
+        if !vex_documents.is_empty() {
+            eprintln!(
+                "VEX: {} of them set aside as not_affected or fixed (listed separately)",
+                vex.set_aside.len()
+            );
+            let kev = vex
+                .set_aside
+                .iter()
+                .filter(|f| f.vulnerability.in_kev)
+                .count();
+            if kev > 0 {
+                eprintln!(
+                    "Warning: {kev} finding(s) set aside by VEX are in the CISA KEV catalogue \
+                     (known to be exploited). Check that the statements are right."
+                );
+            }
+            if vex.keeping_without_purl > 0 {
+                eprintln!(
+                    "Warning: {} affected or under_investigation VEX statement(s) give no PURL, \
+                     so they could not be applied. Check them by hand.",
+                    vex.keeping_without_purl
+                );
+            }
+            if vex.unmatched > 0 {
+                eprintln!(
+                    "Note: {} of {} VEX statement(s) name no finding of this scan. To set a \
+                     finding aside, a statement needs the same vulnerability ID and the same PURL, \
+                     with its version and qualifiers, and a date that is not in the future.",
+                    vex.unmatched, vex.statements
+                );
+            }
+        }
         warn_scan_gaps(&scan_gaps);
         if !unverified.is_empty() {
             eprintln!(
@@ -131,13 +178,14 @@ mod commands {
             args.file.clone(),
             sbom.format_detected,
             sbom.components,
-            vulns,
+            vex.vulnerabilities,
             license_issues,
         )
         .with_scan_gaps(scan_gaps)
         .with_offline(args.offline)
         .with_unverified(unverified)
-        .with_not_in_snapshot(not_in_snapshot);
+        .with_not_in_snapshot(not_in_snapshot)
+        .with_vex_findings(vex.set_aside);
 
         let severity = args.severity_threshold();
         let product = args.product_metadata();

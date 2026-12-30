@@ -28,6 +28,12 @@ pub fn generate_badge_svg(report: &AnalysisReport) -> String {
         ("#9f9f9f", "offline scan".to_string())
     } else if !report.unverified.is_empty() {
         ("#9f9f9f", "0 vulns (unverified)".to_string())
+    } else if !report.vex_findings.is_empty() {
+        // The statements are not verified, so no green badge from them.
+        (
+            "#9f9f9f",
+            format!("0 vulns ({} by VEX)", report.vex_findings.len()),
+        )
     } else {
         ("#44cc11", "0 vulns".to_string())
     };
@@ -87,6 +93,7 @@ mod tests {
             offline: false,
             unverified: Vec::new(),
             not_in_snapshot: Vec::new(),
+            vex_findings: Vec::new(),
             timestamp: chrono::Utc::now(),
             stats: AnalysisStats {
                 total_components: 0,

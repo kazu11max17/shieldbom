@@ -9,6 +9,7 @@ use anyhow::Result;
 use colored::Colorize;
 
 use crate::models::{AnalysisReport, AnalysisStats, ScanGap, Severity};
+use crate::vex::VexFinding;
 
 /// Disclaimer text included in all output formats.
 pub const DISCLAIMER: &str = "DISCLAIMER: This report is provided \"AS IS\" without warranty of any kind. Vulnerability results are based on publicly available data sources (e.g., OSV.dev, NVD) which may be incomplete or delayed. The absence of reported vulnerabilities does not guarantee that the software is free of security issues. This tool assists with security analysis but does not constitute a complete security assessment, legal advice, or certification of regulatory compliance (including EU CRA conformity). Users are solely responsible for their own compliance determinations. Always perform additional security assessments as appropriate.";
@@ -187,6 +188,64 @@ pub fn summarize_names(names: &[String]) -> String {
     out.join(", ")
 }
 
+/// Heading of the findings set aside by VEX statements.
+pub(crate) const VEX_HEADING: &str = "Set aside by VEX statements";
+
+/// Shown with the findings set aside by VEX statements.
+pub(crate) const VEX_NOTE: &str = "The VEX files given to this scan mark these findings as not_affected or fixed. They are not in the counts and do not affect the exit code. ShieldBOM does not check whether the statements are true or who wrote them.";
+
+/// A finding set aside by a VEX statement, as text for the reports.
+#[derive(serde::Serialize)]
+pub(crate) struct VexRow {
+    pub(crate) cve_id: String,
+    pub(crate) severity: String,
+    pub(crate) severity_class: String,
+    pub(crate) component: String,
+    pub(crate) in_kev: bool,
+    /// Status and reason.
+    pub(crate) statement: String,
+    /// Author, date and document.
+    pub(crate) source: String,
+}
+
+pub(crate) fn vex_rows(report: &AnalysisReport) -> Vec<VexRow> {
+    report
+        .vex_findings
+        .iter()
+        .map(|f| {
+            let v = &f.vulnerability;
+            let severity = v.severity.to_string();
+            VexRow {
+                cve_id: single_line(&v.cve_id),
+                severity_class: severity.to_lowercase(),
+                severity,
+                component: single_line(&format!("{} @ {}", v.component_name, v.component_version)),
+                in_kev: v.in_kev,
+                statement: vex_statement(f),
+                source: single_line(&format!(
+                    "{}, {}, {}",
+                    truncate_str(&f.author, 100),
+                    f.timestamp.format("%Y-%m-%d"),
+                    truncate_str(&f.document, 200)
+                )),
+            }
+        })
+        .collect()
+}
+
+/// Status and reason of a VEX statement, on one line.
+pub(crate) fn vex_statement(finding: &VexFinding) -> String {
+    let mut text = finding.status.to_string();
+    if let Some(justification) = finding.justification {
+        text.push_str(&format!(" ({justification})"));
+    }
+    if let Some(impact) = &finding.impact_statement {
+        text.push_str(": ");
+        text.push_str(&truncate_str(&single_line(impact), 300));
+    }
+    text
+}
+
 /// Whether the table output may say "No issues found."
 pub(crate) fn can_claim_no_issues(report: &AnalysisReport) -> bool {
     report.vulnerabilities.is_empty()
@@ -194,6 +253,7 @@ pub(crate) fn can_claim_no_issues(report: &AnalysisReport) -> bool {
         && report.is_complete()
         && !report.offline
         && report.unverified.is_empty()
+        && report.vex_findings.is_empty()
 }
 
 pub fn render(report: &AnalysisReport, format: OutputFormat) -> Result<()> {
@@ -311,6 +371,29 @@ fn render_table(report: &AnalysisReport) -> Result<()> {
             }
             if let Some(fixed) = &vuln.fixed_version {
                 println!("    Fix: upgrade to {}", fixed.green());
+            }
+        }
+        println!();
+    }
+
+    if !report.vex_findings.is_empty() {
+        println!(
+            "{}",
+            format!("{VEX_HEADING} ({})", report.vex_findings.len()).bold()
+        );
+        println!("{:-<80}", "");
+        println!("  {VEX_NOTE}");
+        for row in vex_rows(report) {
+            println!("  [{}] {} {}", row.severity, row.cve_id, row.component);
+            println!("    VEX: {}", row.statement);
+            println!("    From: {}", row.source.dimmed());
+            if row.in_kev {
+                println!(
+                    "{}",
+                    "    ⚠ CISA KEV — actively exploited in the wild"
+                        .red()
+                        .bold()
+                );
             }
         }
         println!();
@@ -512,5 +595,88 @@ mod tests {
         assert!(!can_claim_no_issues(
             &report_with_gaps(0).with_unverified(vec!["zlib1g@1".to_string()])
         ));
+    }
+
+    // A finding set aside by a VEX file must be visible in every format and
+    // must not turn into a clean result.
+    #[test]
+    fn test_vex_findings_are_shown_and_are_not_a_clean_result() {
+        use crate::models::SourceFormat;
+        use crate::vex::{self, tests as t};
+        let purl = "pkg:npm/lodash@4.17.20";
+        let document = vex::parse(&t::document(serde_json::json!([{
+            "vulnerability": {"name": "CVE-2021-23337"},
+            "products": [{"@id": purl}],
+            "status": "not_affected",
+            "justification": "vulnerable_code_not_in_execute_path",
+            "impact_statement": "<b>not\u{1b}[31m called</b>\nPASS",
+        }])))
+        .unwrap();
+        let components = vec![t::component("lodash", "4.17.20", Some(purl))];
+        let mut finding = t::finding("lodash", "4.17.20", "CVE-2021-23337");
+        finding.in_kev = true;
+        let out = vex::apply(&[document], &components, vec![finding]);
+        let report = AnalysisReport::new(
+            "sbom.json".into(),
+            SourceFormat::CycloneDx15Json,
+            components,
+            out.vulnerabilities,
+            vec![],
+        )
+        .with_vex_findings(out.set_aside);
+        assert_eq!(report.stats.total_vulns, 0);
+        assert_eq!(report.exit_code(&Severity::Low), 0);
+        assert!(!can_claim_no_issues(&report));
+
+        let statement = "not_affected (vulnerable_code_not_in_execute_path)";
+        let html = html::render_html(&report).unwrap();
+        let cra = cra::render_cra(&report, &ProductMetadata::default()).unwrap();
+        for page in [&html, &cra] {
+            assert!(page.contains(VEX_HEADING));
+            assert!(page.contains("CVE-2021-23337"));
+            assert!(page.contains(statement));
+            assert!(page.contains("Example Author, 2026-01-01"));
+            assert!(!page.contains("<b>not"));
+            assert!(page.contains("No findings other than those set aside"));
+        }
+        // Review, not Pass, with the KEV entry named.
+        assert_eq!(cra.matches(">PASS<").count(), 1, "only the SBOM row");
+        assert!(cra.contains(
+            "No known vulnerabilities remain apart from those set aside by VEX statements."
+        ));
+        assert!(cra.contains("listed in the CISA KEV catalogue: CVE-2021-23337."));
+
+        let sarif: serde_json::Value =
+            serde_json::from_str(&sarif::to_sarif_string(&report).unwrap()).unwrap();
+        let result = &sarif["runs"][0]["results"][0];
+        assert_eq!(result["ruleId"], "CVE-2021-23337");
+        // In a run with suppressions, every result has the property.
+        let mut both: AnalysisReport =
+            serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
+        both.vulnerabilities = vec![t::finding("other", "1.0", "CVE-2020-1")];
+        let run: serde_json::Value =
+            serde_json::from_str(&sarif::to_sarif_string(&both).unwrap()).unwrap();
+        let results = &run["runs"][0]["results"];
+        assert_eq!(results[0]["suppressions"], serde_json::json!([]));
+        assert_eq!(results[1]["suppressions"].as_array().unwrap().len(), 1);
+        both.vex_findings.clear();
+        assert!(!sarif::to_sarif_string(&both)
+            .unwrap()
+            .contains("suppressions"));
+        assert_eq!(result["suppressions"][0]["kind"], "external");
+        assert_eq!(result["suppressions"][0]["status"], "accepted");
+        let badge = badge::generate_badge_svg(&report);
+        assert!(badge.contains("0 vulns (1 by VEX)") && !badge.contains("#44cc11"));
+
+        let row = &vex_rows(&report)[0];
+        assert!(!row.statement.contains(['\n', '\u{1b}']));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["vex_findings"][0]["status"], "not_affected");
+        let back: AnalysisReport = serde_json::from_value(json).unwrap();
+        assert_eq!(back.vex_findings.len(), 1);
+        // Reports saved by older versions.
+        let mut old = serde_json::to_value(&back).unwrap();
+        old.as_object_mut().unwrap().remove("vex_findings");
+        assert!(serde_json::from_value::<AnalysisReport>(old).is_ok());
     }
 }

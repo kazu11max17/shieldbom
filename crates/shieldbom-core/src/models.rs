@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::vex::VexFinding;
+
 /// Unified component model - format-agnostic internal representation
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Component {
@@ -229,6 +231,11 @@ pub struct AnalysisReport {
     /// checked for vulnerabilities.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_in_snapshot: Vec<String>,
+    /// Findings set aside by a VEX statement (`not_affected` or `fixed`).
+    /// They are not in `vulnerabilities`, `stats` or the exit code. The
+    /// statements are not verified, so such a result cannot support a Pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vex_findings: Vec<VexFinding>,
 }
 
 /// A vulnerability lookup that did not produce a trustworthy answer.
@@ -279,7 +286,14 @@ impl AnalysisReport {
             offline: false,
             unverified: Vec::new(),
             not_in_snapshot: Vec::new(),
+            vex_findings: Vec::new(),
         }
+    }
+
+    /// Records findings set aside by VEX statements.
+    pub fn with_vex_findings(mut self, vex_findings: Vec<VexFinding>) -> Self {
+        self.vex_findings = vex_findings;
+        self
     }
 
     /// Records components an offline scan could not check.

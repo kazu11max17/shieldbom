@@ -78,6 +78,9 @@ fn build_context(report: &AnalysisReport) -> Result<tera::Context> {
         })
         .collect();
     ctx.insert("vulnerabilities", &vulns);
+    ctx.insert("vex_findings", &super::vex_rows(report));
+    ctx.insert("vex_heading", super::VEX_HEADING);
+    ctx.insert("vex_note", super::VEX_NOTE);
 
     // License issues
     let license_issues: Vec<TemplateLicenseIssue> = report

@@ -5,4 +5,5 @@ pub mod models;
 pub mod parser;
 pub mod report;
 pub mod version;
+pub mod vex;
 pub mod vuln;

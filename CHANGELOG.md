@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `scan --vex <FILE>` reads OpenVEX 0.2.0 files (repeatable). Findings that a statement marks
+  `not_affected` or `fixed`, with exactly the same vulnerability ID and versioned PURL, are listed in
+  a separate section in every format, with the status, the reason and the author, and no longer
+  count for the exit code. A later `affected` or `under_investigation` statement brings them back.
+  The statements are not verified: the CRA report never shows `PASS` for the vulnerability item when
+  a finding was set aside, and a CISA KEV entry that is set aside no longer makes it `FAIL` (its ID is
+  still listed). CSAF is not supported. (#2)
+
 ### Fixed
 - An SPDX package with several CPEs is now looked up in NVD under each of them (up to 10 names; more
   are reported as not checked). Only one was used, so a wrong guess gave 0 findings with no
@@ -31,9 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 If your SBOM has such components, re-run the scan with this release and regenerate any CRA report.
 
 ### Changed
-- JSON output: a component with several CPEs has the further ones in `other_cpes`.
-- `shieldbom-core`: `Component` has a new public field, `other_cpes`. Code that builds a
-  `Component` has to set it.
+- JSON output: a component with several CPEs has the further ones in `other_cpes`, and findings set
+  aside with `--vex` are in `vex_findings`.
+- `shieldbom-core`: `Component` has a new public field, `other_cpes`, and `AnalysisReport` has
+  `vex_findings`. Code that builds these structs directly has to set them.
 
 ## [0.3.12] - 2026-12-25
 

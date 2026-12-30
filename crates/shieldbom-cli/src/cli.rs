@@ -63,6 +63,12 @@ pub struct ScanArgs {
     #[arg(long, requires = "offline")]
     pub db: Option<PathBuf>,
 
+    /// OpenVEX 0.2.0 file with statements about this SBOM's components; can be
+    /// given more than once. Findings marked not_affected or fixed are listed
+    /// separately and do not affect the exit code
+    #[arg(long, value_name = "FILE")]
+    pub vex: Vec<PathBuf>,
+
     /// Allow scanning with a stale local database (more than 30 days old, or never
     /// updated completely)
     #[arg(long)]
