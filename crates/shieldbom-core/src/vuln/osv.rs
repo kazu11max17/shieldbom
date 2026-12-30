@@ -837,6 +837,7 @@ mod tests {
             version: version.to_string(),
             supplier: None,
             cpe: None,
+            other_cpes: Vec::new(),
             purl: purl.map(String::from),
             licenses: vec![],
             hashes: vec![],

@@ -174,7 +174,7 @@ pub async fn query_batch<'a>(
         }
 
         // An empty keyword matches every CVE in NVD.
-        if cpe_of(component).is_none() && component.name.trim().is_empty() {
+        if cpes_of(component).next().is_none() && component.name.trim().is_empty() {
             gaps.push(ScanGap::new(
                 component,
                 "NVD",
@@ -221,15 +221,10 @@ pub async fn query_batch<'a>(
         }
         let (vulns, gap) = merge_lookups(outcomes);
         results.extend(vulns.into_iter().map(|v| (*component, v)));
-        if let Some(reason) = gap {
-            gaps.push(ScanGap::new(component, "NVD", reason));
-        } else if cpe_version_is_na(component) {
-            gaps.push(ScanGap::new(
-                component,
-                "NVD",
-                "the version in the CPE is \"-\" (not applicable); CVEs for the \
-                 component's version not looked up",
-            ));
+        let mut reasons: Vec<String> = gap.into_iter().collect();
+        reasons.extend(cpe_gap_reasons(component));
+        if !reasons.is_empty() {
+            gaps.push(ScanGap::new(component, "NVD", reasons.join("; ")));
         }
     }
 
@@ -246,36 +241,152 @@ enum Lookup {
     },
 }
 
+/// Most CPE names looked up for one component. Without an API key each takes
+/// about 6.5 seconds, so the list in an SBOM must not decide how long a scan
+/// runs.
+const MAX_CPE_NAMES: usize = 10;
+
+/// What the component's CPEs leave unchecked even when every lookup succeeds.
+fn cpe_gap_reasons(component: &Component) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if cpe_version_is_na(component) {
+        reasons.push(
+            "the version in the CPE is \"-\" (not applicable); CVEs for the \
+             component's version not looked up"
+                .to_string(),
+        );
+    }
+    if cpe_version_differs(component) {
+        reasons.push(
+            "the version in the CPE is not the component's version; CVEs for the \
+             component's version may be missing"
+                .to_string(),
+        );
+    }
+    if cpe_lookup_names(component).1 {
+        reasons.push(format!(
+            "the SBOM lists more than {MAX_CPE_NAMES} CPE names; only the first \
+             {MAX_CPE_NAMES} looked up"
+        ));
+    }
+    reasons
+}
+
+/// Whether a CPE is looked up for another release than the component's. NVD
+/// selects the CVEs by the version in the CPE and they are then filtered by
+/// the component's version, so only CVEs that affect both are left: OpenSSL
+/// 1.1.1i with a CPE for 1.1.1f lost CVE-2021-3450 (from 1.1.1h).
+///
+/// NVD keeps the `p1` of `8.9p1` in the update field (`8.9:p1`), so that is
+/// the same release. It keeps a release letter in the version: `1.1.1:i` is
+/// looked up as 1.1.1 and lost the same CVE, so that is a difference.
+fn cpe_version_differs(component: &Component) -> bool {
+    let Some(own) = Release::of(version_without_epoch(component)) else {
+        return false;
+    };
+    cpe_lookup_names(component).0.iter().any(|(_, name)| {
+        let fields = split_cpe_fields(name);
+        let field = |i: usize| fields.get(i).map_or(String::new(), |f| f.replace('\\', ""));
+        let (version, update) = (field(5), field(6));
+        match Release::of(&version) {
+            Some(release) if release == own => false,
+            Some(_) => match (&own, Release::of(&format!("{version}{update}"))) {
+                (Release::Text(own), Some(Release::Text(joined))) => joined != *own,
+                _ => true,
+            },
+            None => false,
+        }
+    })
+}
+
+/// What two versions are compared by to tell whether they are one release.
+/// What follows the first `-`, `+` or `~` (a pre-release or a package
+/// revision) is left out.
+#[derive(Debug, PartialEq)]
+enum Release {
+    /// The numbers and the release letter, so that `2.4` is `2.4.0`.
+    Numbers([u64; 4], Option<String>),
+    /// A version that [`SemVer`] cannot read (`8.9p1`), as text.
+    Text(String),
+}
+
+impl Release {
+    /// `None` when the version does not start with a number.
+    fn of(version: &str) -> Option<Self> {
+        let version = without_v(version.trim());
+        let release = version.split(['-', '+', '~']).next().unwrap_or(version);
+        if !release.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        // Alpine writes `8.9_p1`, and `1.36.1_git20230801` for a snapshot.
+        let release = release.to_ascii_lowercase().replace("_p", "p");
+        let release = release.split("_git").next().unwrap_or(&release);
+        Some(match SemVer::parse(release) {
+            Some(v) => Self::Numbers([v.major, v.minor, v.patch, v.fourth], v.letter),
+            None => Self::Text(release.to_string()),
+        })
+    }
+}
+
+/// `v3.0.7` as `3.0.7`; anything else as it is.
+fn without_v(version: &str) -> &str {
+    version
+        .strip_prefix(['v', 'V'])
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(version)
+}
+
 /// Whether the component's CPE is looked up with `-` (not applicable) as the
 /// version: NVD then does not select the CVEs by the component's version, and
 /// a CVE that lists the product as `-` (usual for hardware) is not matched
 /// with the component's version either.
 fn cpe_version_is_na(component: &Component) -> bool {
-    let Some(cpe) = cpe_of(component) else {
-        return false;
-    };
-    cpe_names_for(cpe, component).iter().any(|(_, name)| {
+    cpe_lookup_names(component).0.iter().any(|(_, name)| {
         split_cpe_fields(name)
             .get(5)
             .is_some_and(|version| version.trim_start_matches('\\') == "-")
     })
 }
 
-/// The component's CPE, unless it is blank: an empty `cpeName` selects every
+/// The component's CPEs without blank ones: an empty `cpeName` selects every
 /// CVE in NVD.
-fn cpe_of(component: &Component) -> Option<&str> {
-    component.cpe.as_deref().filter(|c| !c.trim().is_empty())
+fn cpes_of(component: &Component) -> impl Iterator<Item = &str> {
+    component
+        .cpe
+        .iter()
+        .chain(&component.other_cpes)
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
 }
 
-/// The NVD lookups for a component. With a CPE, that CPE. Without one, a
+/// The CPE names to look up for the component's CPEs, each name once, and
+/// whether there are more than [`MAX_CPE_NAMES`].
+fn cpe_lookup_names(component: &Component) -> (Vec<(&'static str, String)>, bool) {
+    let mut names: Vec<(&'static str, String)> = Vec::new();
+    for cpe in cpes_of(component) {
+        for (label, name) in cpe_names_for(cpe, component) {
+            if names.iter().any(|(_, n)| *n == name) {
+                continue;
+            }
+            if names.len() == MAX_CPE_NAMES {
+                return (names, true);
+            }
+            names.push((label, name));
+        }
+    }
+    (names, false)
+}
+
+/// The NVD lookups for a component. With CPEs, those CPEs. Without one, a
 /// keyword search on the name and a CPE search for `<name>:<name>`: the
 /// keyword search only finds CVEs whose description contains the name, and
 /// missed e.g. CVE-2024-9143 on OpenSSL 1.1.1k. A name a CPE cannot hold
 /// (non-ASCII) gets the keyword search only, as a name whose NVD vendor
 /// differs from it gets no CPE results: the CPE search is a supplement.
 fn lookups_for(component: &Component) -> Vec<Lookup> {
-    if let Some(cpe) = cpe_of(component) {
-        return cpe_names_for(cpe, component)
+    let (names, _) = cpe_lookup_names(component);
+    if !names.is_empty() {
+        return names
             .into_iter()
             .map(|(label, name)| Lookup::Query {
                 label,
@@ -322,11 +433,34 @@ fn cpe_names_for(cpe: &str, component: &Component) -> Vec<(&'static str, String)
         fields[5] = version;
         fields.join(":")
     };
+    // NVD rejects a CPE name without a version (HTTP 404): ask for the
+    // component's, when it is one that can be compared. Not for hardware, which
+    // NVD lists without a version: any version would get an empty answer.
+    let own = version_without_epoch(component);
+    let is_hardware = fields.get(2) == Some(&"h");
+    if matches!(raw, "*" | "") && !is_hardware && SemVer::parse(own).is_some() && !is_date_like(own)
+    {
+        if let Some(own) = cpe_name_part(own) {
+            return cpe_names_for(&with_version(&own), component);
+        }
+    }
     let is_epoch = |e: &str| !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit());
     let version = match raw.split_once("\\:") {
         Some((epoch, rest)) if is_epoch(epoch) && !rest.is_empty() => rest,
         _ => raw,
     };
+    // NVD lists `v3.0.7` for a few products and `3.0.7` for most.
+    let plain = without_v(version);
+    if plain != version {
+        let mut names = vec![("CPE", with_version(version))];
+        let plain = cpe_names_for(&with_version(plain), component);
+        names.extend(
+            plain
+                .into_iter()
+                .map(|(_, name)| ("CPE without the \"v\"", name)),
+        );
+        return names;
+    }
     let unescaped = version.replace('\\', "");
     // `-` alone is "not applicable" in a CPE.
     let release = version
@@ -835,19 +969,23 @@ fn cpe_matches_component(cpe_criteria: &str, component: &Component) -> CpeMatch 
         None => return CpeMatch::None,
     };
 
-    // If the component has its own CPE, compare directly
-    if let Some(component_cpe) = &component.cpe {
-        if let Some(comp_parts) = parse_cpe_parts(component_cpe) {
-            // Compare vendor (fuzzy) and product (exact)
-            let vendor_match = fuzzy_vendor_match(&cpe_parts.vendor, &comp_parts.vendor);
-            let product_match =
-                cpe_parts.product.to_lowercase() == comp_parts.product.to_lowercase();
-            return if vendor_match && product_match {
-                CpeMatch::Exact
-            } else {
-                CpeMatch::None
-            };
-        }
+    // If the component has its own CPEs, compare directly
+    let (names, _) = cpe_lookup_names(component);
+    let own: Vec<_> = names
+        .iter()
+        .filter_map(|(_, name)| parse_cpe_parts(name))
+        .collect();
+    if !own.is_empty() {
+        // Compare vendor (fuzzy) and product (exact)
+        let matches = own.iter().any(|own| {
+            fuzzy_vendor_match(&cpe_parts.vendor, &own.vendor)
+                && cpe_parts.product.to_lowercase() == own.product.to_lowercase()
+        });
+        return if matches {
+            CpeMatch::Exact
+        } else {
+            CpeMatch::None
+        };
     }
 
     // Fallback: match CPE product against component name. A language
@@ -1138,6 +1276,7 @@ mod tests {
             version: version.to_string(),
             supplier: None,
             cpe: cpe.map(|s| s.to_string()),
+            other_cpes: Vec::new(),
             purl: None,
             licenses: vec![],
             hashes: vec![],
@@ -2399,13 +2538,14 @@ mod tests {
             ("3.0.7-1", None, &["3.0.7-1", "3.0.7"]),
             ("1\\:3.0.7-1", None, &["3.0.7-1", "3.0.7"]),
             ("3.0.7-0.1.rc1.el9", rpm, &["3.0.7-0.1.rc1.el9", "3.0.7"]),
+            // No version: the component's.
+            ("*", rpm, &["3.0.7"]),
             // As given.
             ("3.0.7", rpm, &["3.0.7"]),
             ("3.0.7-rc1", rpm, &["3.0.7-rc1"]),
             ("3.0.7-1", Some("pkg:npm/openssl"), &["3.0.7-1"]),
             ("2023-11-16", None, &["2023-11-16"]),
             ("-", rpm, &["-"]),
-            ("*", rpm, &["*"]),
             ("1\\:", rpm, &["1\\:"]),
             ("a\\:3.0.7", None, &["a\\:3.0.7"]),
         ];
@@ -2557,5 +2697,182 @@ mod tests {
         // A single lookup (CPE given) keeps the old, unprefixed message.
         let (_, gap) = merge_lookups(vec![("CPE", vec![], Some("HTTP 404".to_string()))]);
         assert_eq!(gap.as_deref(), Some("HTTP 404"));
+    }
+
+    const OPENSSL_307: &str = "cpe:2.3:a:openssl:openssl:3.0.7:*:*:*:*:*:*:*";
+
+    fn with_cpes(version: &str, cpes: &[&str]) -> Component {
+        let mut c = make_component("somelib", version, cpes.first().copied());
+        c.other_cpes = cpes.iter().skip(1).map(|c| c.to_string()).collect();
+        c
+    }
+
+    // Only the first CPE was looked up: a wrong first guess gave 0 findings
+    // and no warning.
+    #[test]
+    fn test_every_cpe_is_looked_up_once() {
+        let guess = "cpe:2.3:a:libssl:libssl:3.0.7:*:*:*:*:*:*:*";
+        let c = with_cpes(
+            "3.0.7",
+            &[guess, OPENSSL_307, "cpe:/a:openssl:openssl:3.0.7", " "],
+        );
+        let (names, more) = cpe_lookup_names(&c);
+        assert!(!more);
+        let names: Vec<_> = names.into_iter().map(|(_, n)| n).collect();
+        assert_eq!(names, [guess, OPENSSL_307]);
+        assert_eq!(lookups_for(&c).len(), 2);
+        assert!(cpe_gap_reasons(&c).is_empty());
+        // The filter accepts NVD entries for any of them, and no others.
+        let nvd = |product: &str| format!("cpe:2.3:a:{product}:*:*:*:*:*:*:*:*");
+        assert_eq!(
+            cpe_matches_component(&nvd("openssl:openssl"), &c),
+            CpeMatch::Exact
+        );
+        assert_eq!(cpe_matches_component(&nvd("zlib:zlib"), &c), CpeMatch::None);
+        // A CPE that is only in `other_cpes` counts too.
+        let mut c = with_cpes("3.0.7", &[" ", OPENSSL_307]);
+        assert_eq!(cpes_of(&c).collect::<Vec<_>>(), [OPENSSL_307]);
+        c.cpe = None;
+        assert_eq!(cpes_of(&c).collect::<Vec<_>>(), [OPENSSL_307]);
+    }
+
+    #[test]
+    fn test_too_many_cpes_are_a_gap() {
+        let cpes = |n: usize| -> Vec<String> {
+            (0..n)
+                .map(|i| format!("cpe:2.3:a:v{i}:p:3.0.7:*:*:*:*:*:*:*"))
+                .collect()
+        };
+        for (n, gap) in [(MAX_CPE_NAMES, false), (MAX_CPE_NAMES + 1, true)] {
+            let cpes = cpes(n);
+            let refs: Vec<&str> = cpes.iter().map(String::as_str).collect();
+            let c = with_cpes("3.0.7", &refs);
+            assert_eq!(lookups_for(&c).len(), MAX_CPE_NAMES);
+            assert_eq!(!cpe_gap_reasons(&c).is_empty(), gap, "{n} CPEs");
+        }
+        // The same names as CPE 2.3 and 2.2 are looked up once, so they are
+        // not over the limit.
+        let mut cpes = cpes(6);
+        cpes.extend((0..6).map(|i| format!("cpe:/a:v{i}:p:3.0.7")));
+        let refs: Vec<&str> = cpes.iter().map(String::as_str).collect();
+        let c = with_cpes("3.0.7", &refs);
+        assert_eq!(lookups_for(&c).len(), 6);
+        assert!(cpe_gap_reasons(&c).is_empty());
+    }
+
+    // `v3.0.7` in a CPE got no CVEs and no warning.
+    #[test]
+    fn test_cpe_version_with_v_is_looked_up_both_ways() {
+        let names = |cpe: &str| -> Vec<String> {
+            cpe_lookup_names(&with_cpes("v3.0.7", &[cpe]))
+                .0
+                .into_iter()
+                .map(|(_, n)| n)
+                .collect()
+        };
+        let v = "cpe:2.3:a:openssl:openssl:v3.0.7:*:*:*:*:*:*:*";
+        assert_eq!(names(v), [v, OPENSSL_307]);
+        assert_eq!(names(OPENSSL_307), [OPENSSL_307]);
+        let word = "cpe:2.3:a:openssl:openssl:vista:*:*:*:*:*:*:*";
+        assert_eq!(names(word), [word]);
+        assert!(cpe_gap_reasons(&with_cpes("3.0.7", &[v])).is_empty());
+    }
+
+    // NVD selects by the CPE's version and the result is filtered by the
+    // component's: with two releases almost nothing is left.
+    #[test]
+    fn test_cpe_for_another_version_is_a_gap() {
+        let cpe = |v: &str| format!("cpe:2.3:a:openssl:openssl:{v}:*:*:*:*:*:*:*");
+        for (component, cpe_version, gap) in [
+            ("1.0", "3.0.7", true),
+            ("3.0.8", "3.0.7", true),
+            ("5.2.4.2", "5.2.4", true),
+            ("3.0.7", "3.0.7", false),
+            ("v3.0.7", "3.0.7", false),
+            ("2.4", "2.4.0", false),
+            ("1:3.0.7-5.el9", "3.0.7", false),
+            ("3.0.7", "1\\:3.0.7-5.el9", false),
+            // CVE-2021-3450 affects 1.1.1h to 1.1.1j, Heartbleed <1.0.1g.
+            ("1.1.1i", "1.1.1f", true),
+            ("1.0.1f", "1.0.1g", true),
+            ("1.1.1i", "1.1.1", true),
+            ("1.1.1", "1.1.1i", true),
+            ("1.1.1i", "1.1.1i", false),
+            ("1.1.1i", "1.1.1I", false),
+            ("3.0.7", "1\\:v3.0.7-5.el9", false),
+            // Not comparable, or reported in another way.
+            ("custom", "3.0.7", false),
+            ("3.0.7", "custom", false),
+            // Versions that SemVer cannot read.
+            ("8.9p1", "9.8p1", true),
+            ("8.9p1", "9.8", true),
+            ("9.2", "8.0p1", true),
+            ("8.9p1", "8.9p1", false),
+            ("1:8.9p1-3ubuntu0.1", "8.9p1", false),
+            ("8.9_p1-r0", "8.9p1", false),
+            ("1.36.1_git20230801-r0", "1.36.1", false),
+            ("1.2_3", "1.23", true),
+            ("1.2.13+dfsg-1", "1.2.11", true),
+            ("1.2.13+dfsg-1", "1.2.13", false),
+            ("3.0.7", "*", false),
+        ] {
+            let c = with_cpes(component, &[&cpe(cpe_version)]);
+            assert_eq!(
+                cpe_version_differs(&c),
+                gap,
+                "{component} with CPE version {cpe_version}"
+            );
+            assert_eq!(!cpe_gap_reasons(&c).is_empty(), gap);
+        }
+    }
+
+    #[test]
+    fn test_letter_in_the_update_field_of_a_cpe() {
+        for (update, gap) in [("i", true), ("f", true), ("*", true), ("sp1", true)] {
+            let c = with_cpes(
+                "1.1.1i",
+                &[&format!(
+                    "cpe:2.3:a:openssl:openssl:1.1.1:{update}:*:*:*:*:*:*"
+                )],
+            );
+            assert_eq!(cpe_version_differs(&c), gap, "update {update}");
+        }
+        // OpenSSH: CVE-2024-6387 was lost for 8.9p1 with a CPE for 9.8:p1.
+        for (version, update, gap) in [("8.9", "p1", false), ("9.8", "p1", true)] {
+            let c = with_cpes(
+                "8.9p1",
+                &[&format!(
+                    "cpe:2.3:a:openbsd:openssh:{version}:{update}:*:*:*:*:*:*"
+                )],
+            );
+            assert_eq!(cpe_version_differs(&c), gap, "{version}:{update}");
+        }
+        // One of several CPEs for another version is enough.
+        let old = "cpe:2.3:a:openssl:openssl:3.0.1:*:*:*:*:*:*:*";
+        assert!(cpe_version_differs(&with_cpes(
+            "3.0.7",
+            &[OPENSSL_307, old]
+        )));
+    }
+
+    // NVD answers HTTP 404 for a CPE name without a version.
+    #[test]
+    fn test_cpe_without_a_version_gets_the_components() {
+        let any = "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*";
+        let names = |version: &str, cpe: &str| -> Vec<String> {
+            let (names, _) = cpe_lookup_names(&with_cpes(version, &[cpe]));
+            names.into_iter().map(|(_, n)| n).collect()
+        };
+        assert_eq!(names("3.0.7", any), [OPENSSL_307]);
+        assert_eq!(names("1:3.0.7", any), [OPENSSL_307]);
+        assert_eq!(names("3.0.7", "cpe:/a:openssl:openssl"), [OPENSSL_307]);
+        // Hardware is listed without a version: not made up, so NVD rejects it.
+        for cpe in ["cpe:2.3:h:v:dev:*:*:*:*:*:*:*:*", "cpe:/h:v:dev"] {
+            assert_eq!(names("1.0", cpe), ["cpe:2.3:h:v:dev:*:*:*:*:*:*:*:*"]);
+        }
+        // Nothing to compare with: sent as given, which NVD rejects (a gap).
+        for version in ["custom", "*", "2023-11-16"] {
+            assert_eq!(names(version, any), [any], "{version}");
+        }
     }
 }

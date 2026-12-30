@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- An SPDX package with several CPEs is now looked up in NVD under each of them (up to 10 names; more
+  are reported as not checked). Only one was used, so a wrong guess gave 0 findings with no
+  warning. Without an API key, each further name adds about 6.5 seconds to the scan. Some tools
+  list guessed CPEs, so findings for another product can also appear.
+- SPDX references of type `cpe22Type`, and reference types written as a URI
+  (`http://spdx.org/rdf/references/cpe23Type`), are now read.
+- SPDX tag-value: an `ExternalRef` with more than one space or a tab between its parts is now
+  read. The CPE or PURL was dropped with no warning, and a CRA report could show `PASS` for the
+  vulnerability check.
+- A CPE whose version starts with `v` (`v3.0.7`) is now also looked up without it. NVD returned
+  only a few of the CVEs for it.
+- A CPE without a version (`*`) is now looked up with the component's version when ShieldBOM can
+  read that version. NVD does not accept `*`, so the component was reported as not checked.
+  Hardware CPEs are still reported as not checked.
+- When a CPE names another version than the component itself (component `1.1.1i`, CPE `1.1.1f`),
+  the component is now reported as not fully checked (exit code 2). CVEs could be missing with
+  no warning (CVE-2021-3450 in this example). `1.1.1:i`, with the letter in the CPE's update
+  field, counts as another version, because NVD looks it up as `1.1.1`. What follows the first
+  `-`, `+` or `~` is not compared, and neither is a version that does not start with a number.
+
+If your SBOM has such components, re-run the scan with this release and regenerate any CRA report.
+
+### Changed
+- JSON output: a component with several CPEs has the further ones in `other_cpes`.
+- `shieldbom-core`: `Component` has a new public field, `other_cpes`. Code that builds a
+  `Component` has to set it.
+
 ## [0.3.12] - 2026-12-25
 
 ### Fixed

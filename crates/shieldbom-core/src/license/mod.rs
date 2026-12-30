@@ -123,6 +123,7 @@ mod tests {
             version: "1.0.0".to_string(),
             supplier: None,
             cpe: None,
+            other_cpes: Vec::new(),
             purl: None,
             licenses: licenses.into_iter().map(String::from).collect(),
             hashes: Vec::new(),

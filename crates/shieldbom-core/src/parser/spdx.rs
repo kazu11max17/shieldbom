@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use anyhow::Result;
 use serde::Deserialize;
 
@@ -65,16 +67,18 @@ pub fn parse_json(content: &str) -> Result<ParsedSbom> {
         .packages
         .into_iter()
         .map(|pkg| {
-            let cpe = pkg
-                .external_refs
-                .iter()
-                .find(|r| r.reference_type.as_deref() == Some("cpe23Type"))
-                .and_then(|r| r.reference_locator.clone());
+            let mut cpes = CpeRefs::default();
+            for r in &pkg.external_refs {
+                if let (Some(ty), Some(locator)) = (&r.reference_type, &r.reference_locator) {
+                    cpes.add(ty, locator);
+                }
+            }
+            let (cpe, other_cpes) = cpes.into_parts();
 
             let purl = pkg
                 .external_refs
                 .iter()
-                .find(|r| r.reference_type.as_deref() == Some("purl"))
+                .find(|r| r.reference_type.as_deref().map(reference_type_name) == Some("purl"))
                 .and_then(|r| r.reference_locator.clone());
 
             let licenses = extract_licenses(&pkg);
@@ -94,6 +98,7 @@ pub fn parse_json(content: &str) -> Result<ParsedSbom> {
                 version: pkg.version_info.unwrap_or_default(),
                 supplier: pkg.supplier,
                 cpe,
+                other_cpes,
                 purl,
                 licenses,
                 hashes,
@@ -179,12 +184,16 @@ pub fn parse_tag_value(content: &str) -> Result<ParsedSbom> {
             "ExternalRef" => {
                 if let Some(ref mut b) = current {
                     // Format: "SECURITY cpe23Type cpe:2.3:..." or "PACKAGE-MANAGER purl pkg:..."
-                    let parts: Vec<&str> = value.splitn(3, ' ').collect();
-                    if parts.len() == 3 {
-                        match parts[1] {
-                            "cpe23Type" => b.cpe = Some(parts[2].to_string()),
-                            "purl" => b.purl = Some(parts[2].to_string()),
-                            _ => {}
+                    // The parts may be aligned with several spaces or tabs.
+                    let parts = value
+                        .split_once(char::is_whitespace)
+                        .and_then(|(_, rest)| rest.trim_start().split_once(char::is_whitespace));
+                    if let Some((ty, locator)) = parts {
+                        let locator = locator.trim_start();
+                        if reference_type_name(ty) == "purl" {
+                            b.purl = Some(locator.to_string());
+                        } else {
+                            b.cpes.add(ty, locator);
                         }
                     }
                 }
@@ -207,10 +216,52 @@ struct TagValueBuilder {
     name: String,
     version: Option<String>,
     supplier: Option<String>,
-    cpe: Option<String>,
+    cpes: CpeRefs,
     purl: Option<String>,
     licenses: Vec<String>,
     hashes: Vec<Hash>,
+}
+
+/// A reference type without the URI prefix that SPDX defines for its own types
+/// (`http://spdx.org/rdf/references/cpe23Type`).
+fn reference_type_name(reference_type: &str) -> &str {
+    let name = reference_type.trim();
+    name.strip_prefix("http://spdx.org/rdf/references/")
+        .unwrap_or(name)
+}
+
+/// The CPEs in the external references of one package.
+#[derive(Default)]
+struct CpeRefs {
+    cpe23: Vec<String>,
+    cpe22: Vec<String>,
+}
+
+impl CpeRefs {
+    /// Keeps the locator if `reference_type` is a CPE type. References of
+    /// another type and blank ones are ignored.
+    fn add(&mut self, reference_type: &str, locator: &str) {
+        let list = match reference_type_name(reference_type) {
+            "cpe23Type" => &mut self.cpe23,
+            "cpe22Type" => &mut self.cpe22,
+            _ => return,
+        };
+        let locator = locator.trim();
+        if !locator.is_empty() {
+            list.push(locator.to_string());
+        }
+    }
+
+    /// The first CPE, and the others, each once. CPE 2.3 names come first.
+    fn into_parts(self) -> (Option<String>, Vec<String>) {
+        let mut seen = HashSet::new();
+        let mut all = self
+            .cpe23
+            .into_iter()
+            .chain(self.cpe22)
+            .filter(|c| seen.insert(c.clone()));
+        (all.next(), all.collect())
+    }
 }
 
 impl TagValueBuilder {
@@ -219,7 +270,7 @@ impl TagValueBuilder {
             name,
             version: None,
             supplier: None,
-            cpe: None,
+            cpes: CpeRefs::default(),
             purl: None,
             licenses: Vec::new(),
             hashes: Vec::new(),
@@ -227,11 +278,13 @@ impl TagValueBuilder {
     }
 
     fn build(self) -> Component {
+        let (cpe, other_cpes) = self.cpes.into_parts();
         Component {
             name: super::sanitize_component_name(&self.name),
             version: self.version.unwrap_or_default(),
             supplier: self.supplier,
-            cpe: self.cpe,
+            cpe,
+            other_cpes,
             purl: self.purl,
             licenses: self.licenses,
             hashes: self.hashes,
@@ -574,5 +627,54 @@ ExternalRef: PACKAGE-MANAGER purl pkg:generic/u-boot@2023.07
             result.components[2].supplier.as_deref(),
             Some("NOASSERTION")
         );
+    }
+
+    #[test]
+    fn test_json_reads_every_cpe() {
+        let sbom = parse_json(
+            r#"{"spdxVersion":"SPDX-2.3","packages":[{"name":"libssl3","versionInfo":"3.0.7",
+            "externalRefs":[
+              {"referenceType":"cpe22Type","referenceLocator":"cpe:/a:openssl:openssl:3.0.7"},
+              {"referenceType":"cpe23Type","referenceLocator":"cpe:2.3:a:libssl3:libssl3:3.0.7"},
+              {"referenceType":"cpe23Type","referenceLocator":" "},
+              {"referenceType":"cpe23Type","referenceLocator":"cpe:2.3:a:libssl3:libssl3:3.0.7"},
+              {"referenceType":"http://spdx.org/rdf/references/cpe23Type",
+               "referenceLocator":"cpe:2.3:a:openssl:openssl:3.0.7"},
+              {"referenceType":"cpe23Type"},
+              {"referenceType":"http://spdx.org/rdf/references/purl",
+               "referenceLocator":"pkg:apk/alpine/libssl3@3.0.7"}]}]}"#,
+        )
+        .unwrap();
+        let c = &sbom.components[0];
+        assert_eq!(c.cpe.as_deref(), Some("cpe:2.3:a:libssl3:libssl3:3.0.7"));
+        assert_eq!(
+            c.other_cpes,
+            [
+                "cpe:2.3:a:openssl:openssl:3.0.7",
+                "cpe:/a:openssl:openssl:3.0.7"
+            ]
+        );
+        assert_eq!(c.purl.as_deref(), Some("pkg:apk/alpine/libssl3@3.0.7"));
+    }
+
+    // Two spaces between the parts of an ExternalRef dropped the CPE without
+    // a warning.
+    #[test]
+    fn test_tag_value_external_ref_spacing_and_every_cpe() {
+        let sbom = parse_tag_value(
+            "SPDXVersion: SPDX-2.3\nPackageName: a\nPackageVersion: 1\n\
+             ExternalRef: SECURITY  cpe23Type\t cpe:2.3:a:x:y:1\n\
+             ExternalRef: SECURITY cpe22Type cpe:/a:x:z:1\n\
+             ExternalRef: PACKAGE-MANAGER  purl  pkg:generic/y@1\n\
+             ExternalRef: SECURITY cpe23Type\n\
+             PackageName: b\nPackageVersion: 1\n",
+        )
+        .unwrap();
+        let a = &sbom.components[0];
+        assert_eq!(a.cpe.as_deref(), Some("cpe:2.3:a:x:y:1"));
+        assert_eq!(a.other_cpes, ["cpe:/a:x:z:1"]);
+        assert_eq!(a.purl.as_deref(), Some("pkg:generic/y@1"));
+        assert!(sbom.components[1].cpe.is_none());
+        assert!(sbom.components[1].other_cpes.is_empty());
     }
 }

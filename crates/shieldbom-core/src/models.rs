@@ -11,6 +11,10 @@ pub struct Component {
     pub version: String,
     pub supplier: Option<String>,
     pub cpe: Option<String>,
+    /// Further CPEs the SBOM lists for this component. Some tools list several
+    /// guesses, and the first one is not necessarily the name NVD uses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_cpes: Vec<String>,
     pub purl: Option<String>,
     pub licenses: Vec<String>,
     pub hashes: Vec<Hash>,

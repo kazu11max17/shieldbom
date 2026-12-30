@@ -138,6 +138,7 @@ mod tests {
                 version: "1.1.1k".to_string(),
                 supplier: Some("OpenSSL Project".to_string()),
                 cpe: None,
+                other_cpes: Vec::new(),
                 purl: Some("pkg:generic/openssl@1.1.1k".to_string()),
                 licenses: vec!["Apache-2.0".to_string()],
                 hashes: vec![Hash {
@@ -151,6 +152,7 @@ mod tests {
                 version: "1.2.11".to_string(),
                 supplier: None,
                 cpe: None,
+                other_cpes: Vec::new(),
                 purl: None,
                 licenses: vec![],
                 hashes: vec![],
