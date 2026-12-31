@@ -20,7 +20,7 @@ cargo clippy -- -D warnings
 cargo fmt --check
 ```
 
-Requires Rust 1.75+ (2021 edition).
+Requires Rust 1.89 or later. CI uses the latest stable version.
 
 Known-answer tests scan small SBOMs against the live OSV.dev, NVD and CISA KEV APIs, so they
 need network access and are skipped by `cargo test`. They check that specific CVEs are or are
@@ -31,7 +31,7 @@ not reported, not the total count (which changes as NVD is updated). Run them wi
 
 1. **Open an issue first** if your change is non-trivial. This avoids wasted effort if the change doesn't align with the project direction.
 2. Fork the repository and create a feature branch from `master`.
-3. Write tests for new functionality.
+3. Write tests for your change.
 4. Run the full check suite before submitting:
    ```bash
    cargo fmt
@@ -43,10 +43,9 @@ not reported, not the total count (which changes as NVD is updated). Run them wi
 ## What We're Looking For
 
 - Bug fixes with regression tests
-- New SBOM format support (e.g., SWID tags)
-- Vulnerability data source integrations
+- Reports of vulnerabilities that ShieldBOM misses or reports wrongly, with a small SBOM that shows it
+- Fixes that keep existing features working (dependency updates, changes in OSV.dev, NVD or CISA KEV)
 - Documentation improvements
-- Performance optimizations with benchmarks
 
 ## Code Style
 
@@ -62,7 +61,7 @@ Open a GitHub issue with:
 - OS and architecture
 - Steps to reproduce
 - Expected vs actual behavior
-- The SBOM file that triggered the issue (if possible)
+- The SBOM file that triggered the issue (if possible; issues are public, so remove confidential information first)
 
 ## License
 

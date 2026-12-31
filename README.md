@@ -264,7 +264,7 @@ cargo test
 Before submitting a PR:
 
 1. Run `cargo fmt` and `cargo clippy`
-2. Add tests for new functionality
+2. Add tests for your change
 3. Keep commits focused -- one logical change per commit
 
 If you are unsure whether a change fits the project direction, open an issue first to discuss.
